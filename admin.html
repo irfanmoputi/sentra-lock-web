@@ -42,6 +42,9 @@
   <!-- Lucide Icons & Supabase JS SDK v2 -->
   <script src="https://unpkg.com/lucide@latest"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <!-- SheetJS (Excel Import/Export) & Mammoth.js (Word .docx Import) -->
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.8.0/mammoth.browser.min.js"></script>
 
   <style>
     html, body {
@@ -472,6 +475,55 @@
         const mm = m % 60;
         if (h > 0) return `${String(h).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
         return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+      },
+
+      compressDataUrl(dataUrl, maxWidth = 800, quality = 0.72) {
+        return new Promise((resolve, reject) => {
+          const img = new Image();
+          img.onload = () => {
+            let w = img.width;
+            let h = img.height;
+            if (w > maxWidth) {
+              h = Math.round((h * maxWidth) / w);
+              w = maxWidth;
+            }
+            const canvas = document.createElement('canvas');
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, w, h);
+            ctx.drawImage(img, 0, 0, w, h);
+            const compressed = canvas.toDataURL('image/jpeg', quality);
+            resolve({
+              dataUrl: compressed,
+              width: w,
+              height: h,
+              sizeKB: Math.round((compressed.length * 3) / 4 / 1024)
+            });
+          };
+          img.onerror = reject;
+          img.src = dataUrl;
+        });
+      },
+
+      compressImageFile(file, maxWidth = 800, quality = 0.72) {
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = async (e) => {
+            try {
+              const res = await this.compressDataUrl(e.target.result, maxWidth, quality);
+              resolve({
+                ...res,
+                originalKB: Math.max(1, Math.round(file.size / 1024))
+              });
+            } catch (err) {
+              reject(err);
+            }
+          };
+          reader.onerror = reject;
+          reader.readAsDataURL(file);
+        });
       }
     };
 
@@ -494,6 +546,9 @@
       monitoringFilter: 'ALL',
       logSeverityFilter: 'ALL',
       schoolLevelFilter: 'ALL',
+      resultClassFilter: 'ALL',
+      resultExamFilter: 'ALL',
+      tempQuestionImage: '',
 
       baseMenus: [
         { id: 'dashboard', label: 'Dashboard', icon: 'layout-dashboard' },
@@ -891,6 +946,139 @@
         UI.toast('Data siswa dihapus.', 'info');
       },
 
+      downloadStudentTemplate() {
+        if (typeof XLSX === 'undefined') {
+          UI.toast('Pustaka Excel belum termuat. Periksa koneksi internet Anda.', 'danger');
+          return;
+        }
+        const sampleRows = [
+          { 'Nama Lengkap': 'Budi Santoso', 'NIS': '2026001', 'NISN': '0098765431', 'Kelas': 'X TKJ 1', 'Password': '123' },
+          { 'Nama Lengkap': 'Siti Rahmawati', 'NIS': '2026002', 'NISN': '0098765432', 'Kelas': 'X TKJ 1', 'Password': '123' }
+        ];
+        const ws = XLSX.utils.json_to_sheet(sampleRows);
+        ws['!cols'] = [{ wch: 26 }, { wch: 15 }, { wch: 16 }, { wch: 16 }, { wch: 14 }];
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, 'Template_Siswa');
+        XLSX.writeFile(wb, 'Template_Impor_Siswa_SentraLock.xlsx');
+        UI.toast('Template Excel Siswa berhasil diunduh.', 'success');
+      },
+
+      openImportStudentsModal() {
+        if (!this.requireSchoolSelected()) return;
+        UI.openModal(
+          'Impor Massal Data Siswa (Excel)',
+          `
+            <div class="space-y-4">
+              <div class="p-3.5 rounded-xl bg-blue-50 border border-blue-200 text-xs text-blue-900 space-y-2">
+                <div class="font-bold flex items-center gap-1.5"><i data-lucide="file-spreadsheet" class="w-4 h-4"></i> Langkah Impor Massal Siswa:</div>
+                <ol class="list-decimal pl-4 space-y-1">
+                  <li>Unduh template Excel resmi agar nama kolom sesuai (<code class="font-mono font-bold">Nama Lengkap, NIS, NISN, Kelas, Password</code>).</li>
+                  <li>Isi seluruh daftar siswa sekolah Anda, lalu simpan file Excel (<code>.xlsx</code> / <code>.xls</code> / <code>.csv</code>).</li>
+                  <li>Nama kelas yang belum terdaftar akan otomatis dibuatkan di menu <strong>Data Kelas</strong>.</li>
+                </ol>
+                <button type="button" onclick="AdminApp.downloadStudentTemplate()" class="mt-1 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs inline-flex items-center gap-1.5">
+                  <i data-lucide="download" class="w-3.5 h-3.5"></i> Unduh Template Excel Siswa (.xlsx)
+                </button>
+              </div>
+              <form id="form-import-students" onsubmit="AdminApp.handleImportStudentsExcel(event)" class="space-y-3">
+                <div>
+                  <label class="block text-xs font-bold text-navy-900 mb-1.5">Pilih File Excel Data Siswa</label>
+                  <input id="file-import-students" type="file" accept=".xlsx,.xls,.csv" required
+                    class="w-full px-3 py-2.5 rounded-xl border border-dashed border-slate-400 bg-slate-50 text-xs file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-blue-600 file:text-white file:font-semibold" />
+                </div>
+              </form>
+            </div>
+          `,
+          `
+            <button onclick="UI.closeModal()" class="px-4 py-2 rounded-xl bg-slate-200 text-slate-700 font-semibold text-xs">Batal</button>
+            <button onclick="document.getElementById('form-import-students').requestSubmit()" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs">Proses Impor Siswa</button>
+          `
+        );
+      },
+
+      async handleImportStudentsExcel(e) {
+        e.preventDefault();
+        if (typeof XLSX === 'undefined') {
+          UI.toast('Pustaka Excel tidak tersedia.', 'danger');
+          return;
+        }
+        const file = document.getElementById('file-import-students')?.files?.[0];
+        if (!file) return;
+
+        try {
+          const buf = await file.arrayBuffer();
+          const wb = XLSX.read(buf, { type: 'array' });
+          const ws = wb.Sheets[wb.SheetNames[0]];
+          const rows = XLSX.utils.sheet_to_json(ws, { defval: '' });
+
+          if (!rows.length) {
+            UI.toast('File Excel kosong atau tidak memiliki baris data.', 'warning');
+            return;
+          }
+
+          let added = 0;
+          let skipped = 0;
+          const existingClasses = Store.bySchool('classes', this.selectedSchoolId);
+          const existingStudents = Store.bySchool('students', this.selectedSchoolId);
+
+          rows.forEach((raw, idx) => {
+            const norm = {};
+            Object.keys(raw).forEach(k => { norm[k.trim().toLowerCase()] = String(raw[k] ?? '').trim(); });
+
+            const name = norm['nama lengkap'] || norm['nama'] || norm['nama siswa'] || '';
+            const nis = norm['nis'] || norm['nim'] || norm['nis / nim'] || '';
+            const nisn = norm['nisn'] || '-';
+            const className = norm['kelas'] || norm['rombel'] || norm['kelas / rombel'] || 'Umum';
+            const password = norm['password'] || norm['sandi'] || '123';
+
+            if (!name || !nis) {
+              skipped += 1;
+              return;
+            }
+            if (existingStudents.some(s => s.nis === nis)) {
+              skipped += 1;
+              return;
+            }
+
+            let clsObj = existingClasses.find(c => c.name.toLowerCase() === className.toLowerCase());
+            if (!clsObj) {
+              clsObj = {
+                id: 'CLS-' + Date.now() + '-' + idx,
+                schoolId: this.selectedSchoolId,
+                name: className,
+                waliKelas: '-',
+                totalStudents: 36
+              };
+              Store.data.classes.push(clsObj);
+              existingClasses.push(clsObj);
+            }
+
+            const newStd = {
+              id: 'STD-' + Date.now() + '-' + idx,
+              schoolId: this.selectedSchoolId,
+              name,
+              nis,
+              nisn: nisn || '-',
+              classId: clsObj.id,
+              className: clsObj.name,
+              password,
+              status: 'Aktif'
+            };
+            Store.data.students.push(newStd);
+            existingStudents.push(newStd);
+            added += 1;
+          });
+
+          Store.save(this.selectedSchoolId);
+          UI.closeModal();
+          this.render();
+          UI.toast(`Impor selesai: ${added} siswa ditambahkan${skipped > 0 ? `, ${skipped} baris dilewati (kosong/duplikat)` : ''}.`, added > 0 ? 'success' : 'warning');
+        } catch (err) {
+          console.error('Import student Excel error:', err);
+          UI.toast('Gagal membaca file Excel. Pastikan format file valid (.xlsx/.xls/.csv).', 'danger');
+        }
+      },
+
       openAddClassModal() {
         if (!this.requireSchoolSelected()) return;
         UI.openModal(
@@ -981,6 +1169,125 @@
         UI.toast('Data guru/pengampu ditambahkan.', 'success');
       },
 
+      deleteTeacher(id) {
+        Store.data.teachers = Store.data.teachers.filter(t => t.id !== id);
+        Store.save(this.selectedSchoolId);
+        this.render();
+        UI.toast('Data guru dihapus.', 'info');
+      },
+
+      downloadTeacherTemplate() {
+        if (typeof XLSX === 'undefined') {
+          UI.toast('Pustaka Excel belum termuat.', 'danger');
+          return;
+        }
+        const sampleRows = [
+          { 'Nama Pengampu': 'Drs. Ahmad Hidayat, M.Pd', 'NIP / NIDN': '197805122005011004', 'Mata Pelajaran': 'Matematika' },
+          { 'Nama Pengampu': 'Nurul Aini, S.Pd', 'NIP / NIDN': '198902182014022001', 'Mata Pelajaran': 'Bahasa Inggris' }
+        ];
+        const ws = XLSX.utils.json_to_sheet(sampleRows);
+        ws['!cols'] = [{ wch: 28 }, { wch: 22 }, { wch: 22 }];
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, 'Template_Guru');
+        XLSX.writeFile(wb, 'Template_Impor_Guru_SentraLock.xlsx');
+        UI.toast('Template Excel Guru berhasil diunduh.', 'success');
+      },
+
+      openImportTeachersModal() {
+        if (!this.requireSchoolSelected()) return;
+        UI.openModal(
+          'Impor Massal Data Guru / Pengampu (Excel)',
+          `
+            <div class="space-y-4">
+              <div class="p-3.5 rounded-xl bg-blue-50 border border-blue-200 text-xs text-blue-900 space-y-2">
+                <div class="font-bold flex items-center gap-1.5"><i data-lucide="file-spreadsheet" class="w-4 h-4"></i> Langkah Impor Massal Guru:</div>
+                <ol class="list-decimal pl-4 space-y-1">
+                  <li>Unduh template Excel guru (<code class="font-mono font-bold">Nama Pengampu, NIP / NIDN, Mata Pelajaran</code>).</li>
+                  <li>Isi daftar guru/dosen, lalu unggah kembali di formulir di bawah ini.</li>
+                </ol>
+                <button type="button" onclick="AdminApp.downloadTeacherTemplate()" class="mt-1 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs inline-flex items-center gap-1.5">
+                  <i data-lucide="download" class="w-3.5 h-3.5"></i> Unduh Template Excel Guru (.xlsx)
+                </button>
+              </div>
+              <form id="form-import-teachers" onsubmit="AdminApp.handleImportTeachersExcel(event)" class="space-y-3">
+                <div>
+                  <label class="block text-xs font-bold text-navy-900 mb-1.5">Pilih File Excel Data Guru</label>
+                  <input id="file-import-teachers" type="file" accept=".xlsx,.xls,.csv" required
+                    class="w-full px-3 py-2.5 rounded-xl border border-dashed border-slate-400 bg-slate-50 text-xs file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-blue-600 file:text-white file:font-semibold" />
+                </div>
+              </form>
+            </div>
+          `,
+          `
+            <button onclick="UI.closeModal()" class="px-4 py-2 rounded-xl bg-slate-200 text-slate-700 font-semibold text-xs">Batal</button>
+            <button onclick="document.getElementById('form-import-teachers').requestSubmit()" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs">Proses Impor Guru</button>
+          `
+        );
+      },
+
+      async handleImportTeachersExcel(e) {
+        e.preventDefault();
+        if (typeof XLSX === 'undefined') {
+          UI.toast('Pustaka Excel tidak tersedia.', 'danger');
+          return;
+        }
+        const file = document.getElementById('file-import-teachers')?.files?.[0];
+        if (!file) return;
+
+        try {
+          const buf = await file.arrayBuffer();
+          const wb = XLSX.read(buf, { type: 'array' });
+          const ws = wb.Sheets[wb.SheetNames[0]];
+          const rows = XLSX.utils.sheet_to_json(ws, { defval: '' });
+
+          if (!rows.length) {
+            UI.toast('File Excel guru kosong.', 'warning');
+            return;
+          }
+
+          let added = 0;
+          let skipped = 0;
+          const existingTeachers = Store.bySchool('teachers', this.selectedSchoolId);
+
+          rows.forEach((raw, idx) => {
+            const norm = {};
+            Object.keys(raw).forEach(k => { norm[k.trim().toLowerCase()] = String(raw[k] ?? '').trim(); });
+
+            const name = norm['nama pengampu'] || norm['nama guru'] || norm['nama'] || norm['nama lengkap'] || '';
+            const nip = norm['nip / nidn'] || norm['nip'] || norm['nidn'] || norm['nuptk'] || '-';
+            const subject = norm['mata pelajaran'] || norm['mapel'] || norm['mata kuliah'] || '-';
+
+            if (!name) {
+              skipped += 1;
+              return;
+            }
+            if (nip !== '-' && existingTeachers.some(t => t.nip === nip)) {
+              skipped += 1;
+              return;
+            }
+
+            const newTch = {
+              id: 'TCH-' + Date.now() + '-' + idx,
+              schoolId: this.selectedSchoolId,
+              name,
+              nip,
+              subject
+            };
+            Store.data.teachers.push(newTch);
+            existingTeachers.push(newTch);
+            added += 1;
+          });
+
+          Store.save(this.selectedSchoolId);
+          UI.closeModal();
+          this.render();
+          UI.toast(`Impor selesai: ${added} guru ditambahkan${skipped > 0 ? `, ${skipped} baris dilewati` : ''}.`, added > 0 ? 'success' : 'warning');
+        } catch (err) {
+          console.error('Import teacher Excel error:', err);
+          UI.toast('Gagal membaca file Excel guru.', 'danger');
+        }
+      },
+
       openAddSubjectModal() {
         if (!this.requireSchoolSelected()) return;
         UI.openModal(
@@ -1031,8 +1338,9 @@
           this.setMenu('subjects');
           return;
         }
+        this.tempQuestionImage = '';
         UI.openModal(
-          'Tambah Butir Soal Pilihan Ganda',
+          'Tambah Butir Soal Manual (Teks & Gambar)',
           `
             <form id="form-add-question" onsubmit="AdminApp.saveNewQuestion(event)" class="space-y-3">
               <div>
@@ -1044,6 +1352,22 @@
               <div>
                 <label class="block text-xs font-semibold text-slate-600 mb-1">Pertanyaan</label>
                 <textarea id="nq-text" required rows="3" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" placeholder="Tulis naskah soal..."></textarea>
+              </div>
+              <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                <div class="flex items-center justify-between gap-2">
+                  <label class="text-xs font-bold text-navy-900 flex items-center gap-1.5">
+                    <i data-lucide="image" class="w-3.5 h-3.5 text-blue-600"></i> Gambar Soal (Opsional — Kompresi Otomatis)
+                  </label>
+                  <span id="nq-img-meta" class="text-[11px] font-semibold text-emerald-700"></span>
+                </div>
+                <input id="nq-image-file" type="file" accept="image/*" onchange="AdminApp.handleQuestionImageSelect(this)"
+                  class="w-full text-xs text-slate-600 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-navy-800 file:text-white file:font-semibold" />
+                <div id="nq-img-preview-wrap" class="hidden relative mt-2">
+                  <img id="nq-img-preview" src="" alt="Preview Gambar Soal" class="max-h-40 rounded-xl border border-slate-300 object-contain bg-white p-1" />
+                  <button type="button" onclick="AdminApp.clearTempQuestionImage()" class="mt-1.5 px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-bold">
+                    Hapus Gambar
+                  </button>
+                </div>
               </div>
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <input id="nq-a" required placeholder="Opsi A (Wajib)" class="px-3 py-2 rounded-xl border border-slate-300 text-xs" />
@@ -1067,6 +1391,36 @@
         );
       },
 
+      async handleQuestionImageSelect(input) {
+        const file = input?.files?.[0];
+        if (!file) return;
+        const metaEl = document.getElementById('nq-img-meta');
+        if (metaEl) metaEl.textContent = 'Mengompres gambar...';
+        try {
+          const result = await UI.compressImageFile(file, 800, 0.72);
+          this.tempQuestionImage = result.dataUrl;
+          const wrap = document.getElementById('nq-img-preview-wrap');
+          const img = document.getElementById('nq-img-preview');
+          if (img) img.src = result.dataUrl;
+          if (wrap) wrap.classList.remove('hidden');
+          if (metaEl) metaEl.textContent = `Terkompres: ${result.originalKB} KB -> ${result.sizeKB} KB`;
+        } catch (err) {
+          this.tempQuestionImage = '';
+          if (metaEl) metaEl.textContent = '';
+          UI.toast('Gagal memproses gambar. Gunakan format JPG/PNG/WEBP.', 'danger');
+        }
+      },
+
+      clearTempQuestionImage() {
+        this.tempQuestionImage = '';
+        const input = document.getElementById('nq-image-file');
+        const wrap = document.getElementById('nq-img-preview-wrap');
+        const metaEl = document.getElementById('nq-img-meta');
+        if (input) input.value = '';
+        if (wrap) wrap.classList.add('hidden');
+        if (metaEl) metaEl.textContent = '';
+      },
+
       saveNewQuestion(e) {
         e.preventDefault();
         const [subjectId, subjectName] = document.getElementById('nq-subject').value.split('|');
@@ -1082,6 +1436,7 @@
           subjectId,
           subjectName,
           text: document.getElementById('nq-text').value.trim(),
+          image: this.tempQuestionImage || '',
           options: {
             A: document.getElementById('nq-a').value.trim(),
             B: document.getElementById('nq-b').value.trim(),
@@ -1091,10 +1446,218 @@
           },
           correct
         });
+        this.tempQuestionImage = '';
         Store.save(this.selectedSchoolId);
         UI.closeModal();
         this.render();
         UI.toast('Soal baru berhasil disimpan ke Bank Soal.', 'success');
+      },
+
+      downloadWordFormatGuide() {
+        const sample = [
+          '1. Ibu kota Provinsi Gorontalo adalah ...',
+          'A. Marisa',
+          'B. Gorontalo',
+          'C. Limboto',
+          'D. Tilamuta',
+          'E. Suwawa',
+          'KUNCI: B',
+          '',
+          '2. Hasil dari 12 x 8 adalah ...',
+          'A. 84',
+          'B. 92',
+          'C. 96',
+          'D. 104',
+          'KUNCI: C'
+        ].join('\r\n');
+        const blob = new Blob([sample], { type: 'application/msword;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'Contoh_Format_Soal_Word_SentraLock.doc';
+        a.click();
+        URL.revokeObjectURL(url);
+        UI.toast('Contoh format soal Word diunduh. Simpan ulang sebagai .docx di Microsoft Word setelah diedit.', 'info');
+      },
+
+      openImportWordModal() {
+        if (!this.requireSchoolSelected()) return;
+        const subjects = Store.bySchool('subjects', this.selectedSchoolId);
+        if (subjects.length === 0) {
+          UI.toast('Tambahkan Mata Pelajaran terlebih dahulu sebelum mengimpor soal.', 'warning');
+          this.setMenu('subjects');
+          return;
+        }
+        UI.openModal(
+          'Impor Soal Otomatis dari File Word (.docx)',
+          `
+            <div class="space-y-4">
+              <div class="p-3.5 rounded-xl bg-blue-50 border border-blue-200 text-xs text-blue-900 space-y-2">
+                <div class="font-bold flex items-center gap-1.5"><i data-lucide="file-text" class="w-4 h-4"></i> Aturan Format File Word (.docx):</div>
+                <pre class="p-2.5 rounded-lg bg-white border border-blue-200 font-mono text-[11px] text-slate-700 overflow-x-auto leading-relaxed">1. Tulis pertanyaan soal di sini...
+(Boleh sisipkan gambar tepat di bawah soal)
+A. Pilihan jawaban A
+B. Pilihan jawaban B
+C. Pilihan jawaban C
+D. Pilihan jawaban D
+E. Pilihan jawaban E (opsional)
+KUNCI: A</pre>
+                <p class="text-[11px] text-blue-800">Gambar yang disisipkan di dalam file <strong>.docx</strong> akan otomatis diekstrak dan dikompres oleh aplikasi agar kapasitas tetap ringan.</p>
+                <button type="button" onclick="AdminApp.downloadWordFormatGuide()" class="px-3 py-1.5 rounded-lg bg-navy-800 hover:bg-navy-900 text-white font-bold text-xs inline-flex items-center gap-1.5">
+                  <i data-lucide="download" class="w-3.5 h-3.5"></i> Unduh Contoh Format Soal
+                </button>
+              </div>
+              <form id="form-import-word" onsubmit="AdminApp.handleImportWordQuestions(event)" class="space-y-3">
+                <div>
+                  <label class="block text-xs font-bold text-navy-900 mb-1">Mata Pelajaran Tujuan</label>
+                  <select id="iw-subject" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm">
+                    ${subjects.map(s => `<option value="${s.id}|${s.name}">${UI.escapeHtml(s.name)}</option>`).join('')}
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-xs font-bold text-navy-900 mb-1">Pilih File Word (.docx)</label>
+                  <input id="file-import-word" type="file" accept=".docx" required
+                    class="w-full px-3 py-2.5 rounded-xl border border-dashed border-slate-400 bg-slate-50 text-xs file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-blue-600 file:text-white file:font-semibold" />
+                </div>
+              </form>
+            </div>
+          `,
+          `
+            <button onclick="UI.closeModal()" class="px-4 py-2 rounded-xl bg-slate-200 text-slate-700 font-semibold text-xs">Batal</button>
+            <button onclick="document.getElementById('form-import-word').requestSubmit()" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs">Impor Soal Word</button>
+          `
+        );
+      },
+
+      async handleImportWordQuestions(e) {
+        e.preventDefault();
+        if (typeof mammoth === 'undefined') {
+          UI.toast('Pustaka pembaca Word (.docx) belum termuat. Periksa koneksi internet Anda.', 'danger');
+          return;
+        }
+        const file = document.getElementById('file-import-word')?.files?.[0];
+        if (!file) return;
+        const [subjectId, subjectName] = document.getElementById('iw-subject').value.split('|');
+
+        try {
+          const arrayBuffer = await file.arrayBuffer();
+          const result = await mammoth.convertToHtml({ arrayBuffer });
+          const wrapper = document.createElement('div');
+          wrapper.innerHTML = result.value || '';
+
+          // Ubah blok HTML dari Word menjadi baris terurut (teks + gambar)
+          const blocks = [];
+          const walk = (node) => {
+            if (node.nodeType === 1) {
+              const tag = node.tagName.toUpperCase();
+              if (tag === 'IMG' && node.src) {
+                blocks.push({ type: 'img', src: node.src });
+                return;
+              }
+              if (tag === 'P' || tag === 'LI' || tag === 'DIV' || tag === 'TR' || /^H[1-6]$/.test(tag)) {
+                const imgs = node.querySelectorAll('img');
+                const txt = (node.textContent || '').replace(/\u00A0/g, ' ').trim();
+                if (txt) {
+                  txt.split(/\r?\n/).forEach(line => {
+                    const clean = line.trim();
+                    if (clean) blocks.push({ type: 'text', text: clean });
+                  });
+                }
+                imgs.forEach(im => { if (im.src) blocks.push({ type: 'img', src: im.src }); });
+                return;
+              }
+              Array.from(node.childNodes).forEach(walk);
+            }
+          };
+          Array.from(wrapper.childNodes).forEach(walk);
+
+          const parsed = [];
+          let current = null;
+          let lastOptionKey = null;
+
+          const pushCurrent = () => {
+            if (current && current.text && current.options.A && current.options.B) {
+              if (!current.correct) current.correct = 'A';
+              if (current.correct === 'E' && !current.options.E) current.correct = 'A';
+              parsed.push(current);
+            }
+          };
+
+          for (const b of blocks) {
+            if (b.type === 'img') {
+              if (current && !current.rawImage) {
+                current.rawImage = b.src;
+              }
+              continue;
+            }
+            const line = b.text;
+            const keyMatch = line.match(/^(?:KUNCI|JAWABAN|ANS|ANSWER)\s*[:=\-]?\s*([A-E])\b/i);
+            const optMatch = line.match(/^([A-E])\s*[\.\)\-:]\s+(.+)$/i);
+            const qMatch = line.match(/^(?:NO\.?\s*)?(\d+)\s*[\.\)\-:]\s+(.+)$/i);
+
+            if (keyMatch && current) {
+              current.correct = keyMatch[1].toUpperCase();
+              lastOptionKey = null;
+            } else if (optMatch && current) {
+              const k = optMatch[1].toUpperCase();
+              current.options[k] = optMatch[2].trim();
+              lastOptionKey = k;
+            } else if (qMatch) {
+              pushCurrent();
+              current = {
+                text: qMatch[2].trim(),
+                rawImage: '',
+                options: { A: '', B: '', C: '', D: '', E: '' },
+                correct: 'A'
+              };
+              lastOptionKey = null;
+            } else if (current) {
+              if (lastOptionKey) {
+                current.options[lastOptionKey] += ' ' + line;
+              } else {
+                current.text += '\n' + line;
+              }
+            }
+          }
+          pushCurrent();
+
+          if (parsed.length === 0) {
+            UI.toast('Tidak ada soal yang terbaca. Pastikan memakai format nomor (1., 2.), opsi (A.-D./E.), dan KUNCI: A.', 'warning');
+            return;
+          }
+
+          // Kompres otomatis setiap gambar yang tertanam dari file Word
+          for (let i = 0; i < parsed.length; i++) {
+            const item = parsed[i];
+            let compressedImg = '';
+            if (item.rawImage) {
+              try {
+                const c = await UI.compressDataUrl(item.rawImage, 800, 0.72);
+                compressedImg = c.dataUrl;
+              } catch (err) {
+                compressedImg = '';
+              }
+            }
+            Store.data.questions.push({
+              id: 'Q-' + Date.now() + '-' + i,
+              schoolId: this.selectedSchoolId,
+              subjectId,
+              subjectName,
+              text: item.text,
+              image: compressedImg,
+              options: item.options,
+              correct: item.correct
+            });
+          }
+
+          Store.save(this.selectedSchoolId);
+          UI.closeModal();
+          this.render();
+          UI.toast(`Berhasil mengimpor ${parsed.length} butir soal dari file Word!`, 'success');
+        } catch (err) {
+          console.error('Import Word error:', err);
+          UI.toast('Gagal membaca file Word. Pastikan file berekstensi .docx (bukan .doc lama).', 'danger');
+        }
       },
 
       deleteQuestion(id) {
@@ -1305,73 +1868,146 @@
             ? `<p class="text-xs text-slate-500">Belum ada catatan aktivitas khusus untuk peserta ini.</p>`
             : `<div class="space-y-2.5">${logs.map(l => `
                 <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs">
-                  <div class="flex items-center justify-between font-bold text-navy-900">
-                    <span>${l.type}</span><span class="font-mono text-slate-400">${l.time}</span>
+                  <div class="flex items-center justify-between mb-1">
+                    <span class="font-mono font-bold text-navy-900">${UI.escapeHtml(l.type)}</span>
+                    <span class="font-mono text-slate-400">${UI.escapeHtml(l.time)}</span>
                   </div>
-                  <p class="text-slate-600 mt-1">${UI.escapeHtml(l.message)}</p>
+                  <p class="text-slate-600">${UI.escapeHtml(l.message)}</p>
                 </div>
               `).join('')}</div>`,
-          `<button onclick="UI.closeModal()" class="px-4 py-2 rounded-xl bg-navy-800 text-white font-bold text-xs">Tutup</button>`
+          `<button onclick="UI.closeModal()" class="px-4 py-2 rounded-xl bg-navy-900 text-white font-bold text-xs">Tutup</button>`
         );
       },
 
-      async generateExitPin6Digit() {
-        if (!this.requireSchoolSelected()) return;
+      generateExitPin6Digit() {
         const school = this.getActiveSchool();
+        if (!school) return;
         const pin = String(Math.floor(100000 + Math.random() * 900000));
-        const now = new Date();
-        const timestamp = `${now.toLocaleDateString('id-ID')} ${now.toTimeString().split(' ')[0]}`;
         school.exitPin = pin;
-        school.exitPinGeneratedAt = timestamp;
+        school.exitPinGeneratedAt = new Date().toLocaleString('id-ID');
         school.pinAttempts = 0;
         school.pinLockedUntil = 0;
-        Store.saveLocalOnly();
-        await CloudDB.pushSchoolBundle(school.id);
-        Store.addLog(school.id, `Admin ${school.name}`, 'PIN_GENERATED', 'info', `PIN Keluar 6 digit baru diterbitkan pada ${timestamp}.`);
+        Store.save(school.id);
+        Store.addLog(school.id, `Admin ${school.name}`, 'PIN_GENERATED', 'info', 'Admin menerbitkan PIN Keluar 6 digit baru.');
         this.render();
-        UI.toast(`PIN Keluar 6 digit untuk ${school.name}: ${pin}`, 'success');
+        UI.toast(`PIN Keluar 6 digit baru diterbitkan: ${pin}`, 'success');
       },
 
-      async revokeExitPin() {
-        if (!this.requireSchoolSelected()) return;
+      revokeExitPin() {
         const school = this.getActiveSchool();
+        if (!school) return;
         school.exitPin = '';
         school.exitPinGeneratedAt = null;
-        Store.saveLocalOnly();
-        await CloudDB.pushSchoolBundle(school.id);
-        Store.addLog(school.id, `Admin ${school.name}`, 'PIN_REVOKED', 'warning', 'PIN Keluar dinonaktifkan oleh Admin.');
+        Store.save(school.id);
+        Store.addLog(school.id, `Admin ${school.name}`, 'PIN_REVOKED', 'warning', 'Admin menonaktifkan PIN Keluar 6 digit.');
         this.render();
-        UI.toast('PIN Keluar telah dinonaktifkan.', 'info');
+        UI.toast('PIN Keluar dinonaktifkan.', 'warning');
       },
 
       updateAdminPinPolicy(e) {
         e.preventDefault();
-        if (!this.requireSchoolSelected()) return;
         const school = this.getActiveSchool();
-        school.maxPinAttempts = parseInt(document.getElementById('cfg-max-try')?.value, 10) || 3;
+        if (!school) return;
+        const maxTry = parseInt(document.getElementById('cfg-max-try')?.value, 10) || 3;
+        school.maxPinAttempts = Math.max(1, Math.min(10, maxTry));
         Store.save(school.id);
-        this.render();
-        UI.toast('Batas percobaan PIN berhasil diperbarui.', 'success');
+        UI.toast(`Batas maksimal percobaan PIN disimpan (${school.maxPinAttempts}x).`, 'success');
       },
 
       updateSchoolSettings(e) {
         e.preventDefault();
-        if (!this.requireSchoolSelected()) return;
         const school = this.getActiveSchool();
-        school.name = document.getElementById('set-school-name').value.trim();
-        school.level = document.getElementById('set-school-level').value;
-        school.address = document.getElementById('set-school-addr').value.trim();
-        school.allowShowScoreAfterSubmit = document.getElementById('set-show-score').checked;
-        const newAdmPass = document.getElementById('set-admin-pass')?.value.trim();
-        if (newAdmPass) school.adminPassword = newAdmPass;
+        if (!school) return;
+        const newName = (document.getElementById('set-school-name')?.value || '').trim();
+        const newLevel = document.getElementById('set-school-level')?.value || school.level;
+        const newAddr = (document.getElementById('set-school-addr')?.value || '').trim();
+        const newPass = (document.getElementById('set-admin-pass')?.value || '').trim();
+        const showScore = !!document.getElementById('set-show-score')?.checked;
+
+        if (!newName) {
+          UI.toast('Nama sekolah tidak boleh kosong.', 'warning');
+          return;
+        }
+        school.name = newName;
+        school.level = newLevel;
+        school.address = newAddr;
+        school.allowShowScoreAfterSubmit = showScore;
+        if (newPass) {
+          school.adminPassword = newPass;
+        }
         Store.save(school.id);
+        Store.addLog(school.id, `Admin ${school.name}`, 'SETTINGS_UPDATED', 'info', 'Identitas & pengaturan sekolah diperbarui.');
         this.render();
-        UI.toast('Pengaturan sekolah berhasil disimpan.', 'success');
+        UI.toast('Pengaturan sekolah berhasil disimpan & disinkronkan.', 'success');
+      },
+
+      getFilteredFinishedResults() {
+        return Store.bySchool('examSessions', this.selectedSchoolId).filter(s => {
+          if (s.status !== 'Selesai') return false;
+          if (this.resultClassFilter !== 'ALL' && s.className !== this.resultClassFilter) return false;
+          if (this.resultExamFilter !== 'ALL' && s.examId !== this.resultExamFilter) return false;
+          return true;
+        });
+      },
+
+      exportResultsExcel() {
+        if (typeof XLSX === 'undefined') {
+          UI.toast('Pustaka Excel belum termuat. Periksa koneksi internet Anda.', 'danger');
+          return;
+        }
+        const finished = this.getFilteredFinishedResults();
+        if (finished.length === 0) {
+          UI.toast('Tidak ada data hasil ujian untuk diekspor pada filter yang dipilih.', 'warning');
+          return;
+        }
+
+        const wb = XLSX.utils.book_new();
+        const schoolName = this.getActiveSchool()?.name || 'SentraLock';
+
+        const formatRows = (list) => list.map((s, idx) => ({
+          'No': idx + 1,
+          'Nama Siswa': s.studentName,
+          'NIS': s.nis,
+          'Kelas': s.className,
+          'Nama Ujian': s.examTitle,
+          'Terjawab': s.answeredCount,
+          'Total Soal': s.totalQuestions,
+          'Nilai': s.score
+        }));
+
+        if (this.resultClassFilter !== 'ALL') {
+          const ws = XLSX.utils.json_to_sheet(formatRows(finished));
+          ws['!cols'] = [{ wch: 5 }, { wch: 26 }, { wch: 15 }, { wch: 14 }, { wch: 28 }, { wch: 10 }, { wch: 11 }, { wch: 10 }];
+          const safeSheet = this.resultClassFilter.replace(/[\\/?*[\]:]/g, '_').slice(0, 31) || 'Hasil';
+          XLSX.utils.book_append_sheet(wb, ws, safeSheet);
+          XLSX.writeFile(wb, `Hasil_Ujian_${safeSheet}_${schoolName.replace(/\s+/g, '_')}.xlsx`);
+          UI.toast(`File Excel hasil ujian kelas ${this.resultClassFilter} diunduh.`, 'success');
+        } else {
+          // Multi-sheet otomatis: 1 sheet per kelas agar guru langsung mudah memeriksa
+          const byClass = {};
+          finished.forEach(s => {
+            const cls = s.className || 'Tanpa_Kelas';
+            if (!byClass[cls]) byClass[cls] = [];
+            byClass[cls].push(s);
+          });
+          Object.keys(byClass).sort().forEach(clsName => {
+            const ws = XLSX.utils.json_to_sheet(formatRows(byClass[clsName]));
+            ws['!cols'] = [{ wch: 5 }, { wch: 26 }, { wch: 15 }, { wch: 14 }, { wch: 28 }, { wch: 10 }, { wch: 11 }, { wch: 10 }];
+            const safeSheet = clsName.replace(/[\\/?*[\]:]/g, '_').slice(0, 31) || 'Kelas';
+            XLSX.utils.book_append_sheet(wb, ws, safeSheet);
+          });
+          XLSX.writeFile(wb, `Hasil_Ujian_PerKelas_${schoolName.replace(/\s+/g, '_')}.xlsx`);
+          UI.toast(`File Excel hasil ujian (${Object.keys(byClass).length} sheet kelas) berhasil diunduh.`, 'success');
+        }
       },
 
       exportResultsCSV() {
         try {
-          const finished = Store.bySchool('examSessions', this.selectedSchoolId).filter(s => s.status === 'Selesai');
+          const finished = this.getFilteredFinishedResults();
+          if (finished.length === 0) {
+            UI.toast('Tidak ada data hasil ujian untuk diekspor.', 'warning');
+            return;
+          }
           const rows = [['Nama Siswa', 'NIS', 'Kelas', 'Ujian', 'Terjawab', 'Total Soal', 'Nilai']];
           finished.forEach(s => rows.push([s.studentName, s.nis, s.className, s.examTitle, s.answeredCount, s.totalQuestions, s.score]));
           const csv = rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n');
@@ -1379,7 +2015,8 @@
           const url = URL.createObjectURL(blob);
           const a = document.createElement('a');
           a.href = url;
-          a.download = 'hasil_ujian_sentra_lock.csv';
+          const suffix = this.resultClassFilter !== 'ALL' ? `_${this.resultClassFilter.replace(/\s+/g, '_')}` : '';
+          a.download = `hasil_ujian_sentra_lock${suffix}.csv`;
           a.click();
           URL.revokeObjectURL(url);
           UI.toast('File CSV hasil ujian diunduh.', 'success');
@@ -1758,6 +2395,7 @@
               <div><h3 class="font-bold text-navy-900">Daftar Peserta Didik</h3><p class="text-xs text-slate-500">Menampilkan ${list.length} dari ${all.length} peserta</p></div>
               <div class="flex flex-wrap items-center gap-2">
                 <input type="text" value="${UI.escapeHtml(this.studentSearch)}" oninput="AdminApp.studentSearch=this.value; AdminApp.render();" placeholder="Cari nama / NIS / kelas..." class="px-3.5 py-2 rounded-xl border border-slate-300 text-xs w-48 sm:w-56 outline-none focus:border-blue-600" />
+                <button onclick="AdminApp.openImportStudentsModal()" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs flex items-center gap-1.5"><i data-lucide="file-spreadsheet" class="w-4 h-4"></i> Impor Excel</button>
                 <button onclick="AdminApp.openAddStudentModal()" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center gap-1.5"><i data-lucide="user-plus" class="w-4 h-4"></i> Tambah Siswa</button>
               </div>
             </div>
@@ -1810,18 +2448,26 @@
         const list = Store.bySchool('teachers', this.selectedSchoolId);
         return `
           <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-            <div class="p-5 border-b border-slate-200 flex items-center justify-between gap-3">
-              <h3 class="font-bold text-navy-900">Daftar Guru / Dosen Pengampu</h3>
-              <button onclick="AdminApp.openAddTeacherModal()" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center gap-1.5"><i data-lucide="user-plus" class="w-4 h-4"></i> Tambah Pengampu</button>
+            <div class="p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+              <div><h3 class="font-bold text-navy-900">Daftar Guru / Dosen Pengampu</h3><p class="text-xs text-slate-500">Total ${list.length} pengampu terdaftar</p></div>
+              <div class="flex flex-wrap items-center gap-2">
+                <button onclick="AdminApp.openImportTeachersModal()" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs flex items-center gap-1.5"><i data-lucide="file-spreadsheet" class="w-4 h-4"></i> Impor Excel</button>
+                <button onclick="AdminApp.openAddTeacherModal()" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center gap-1.5"><i data-lucide="user-plus" class="w-4 h-4"></i> Tambah Pengampu</button>
+              </div>
             </div>
             <div class="overflow-x-auto">
               <table class="w-full text-left text-sm">
                 <thead class="bg-slate-50 text-xs uppercase text-slate-500 border-b border-slate-200">
-                  <tr><th class="px-5 py-3">Nama Pengampu</th><th class="px-5 py-3">NIP / NIDN</th><th class="px-5 py-3">Mata Pelajaran</th></tr>
+                  <tr><th class="px-5 py-3">Nama Pengampu</th><th class="px-5 py-3">NIP / NIDN</th><th class="px-5 py-3">Mata Pelajaran</th><th class="px-5 py-3 text-right">Aksi</th></tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">
-                  ${list.length === 0 ? `<tr><td colspan="3" class="px-5 py-10 text-center text-xs text-slate-400">Belum ada data pengampu.</td></tr>` : list.map(t => `
-                    <tr><td class="px-5 py-3.5 font-semibold text-navy-900">${UI.escapeHtml(t.name)}</td><td class="px-5 py-3.5 font-mono text-xs text-slate-600">${UI.escapeHtml(t.nip)}</td><td class="px-5 py-3.5">${UI.escapeHtml(t.subject)}</td></tr>
+                  ${list.length === 0 ? `<tr><td colspan="4" class="px-5 py-10 text-center text-xs text-slate-400">Belum ada data pengampu.</td></tr>` : list.map(t => `
+                    <tr class="hover:bg-slate-50/70">
+                      <td class="px-5 py-3.5 font-semibold text-navy-900">${UI.escapeHtml(t.name)}</td>
+                      <td class="px-5 py-3.5 font-mono text-xs text-slate-600">${UI.escapeHtml(t.nip)}</td>
+                      <td class="px-5 py-3.5">${UI.escapeHtml(t.subject)}</td>
+                      <td class="px-5 py-3.5 text-right"><button onclick="AdminApp.deleteTeacher('${t.id}')" class="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50"><i data-lucide="trash-2" class="w-4 h-4"></i></button></td>
+                    </tr>
                   `).join('')}
                 </tbody>
               </table>
@@ -1864,30 +2510,35 @@
         return `
           <div class="space-y-4">
             <div class="flex flex-wrap items-center justify-between gap-3">
-              <div><h3 class="font-bold text-navy-900">Koleksi Bank Soal (${list.length} Butir)</h3><p class="text-xs text-slate-500">Mendukung 4 opsi (A–D) maupun 5 opsi (A–E).</p></div>
+              <div><h3 class="font-bold text-navy-900">Koleksi Bank Soal (${list.length} Butir)</h3><p class="text-xs text-slate-500">Mendukung 4 opsi (A–D) / 5 opsi (A–E), gambar terkompresi otomatis, dan impor file Word (.docx).</p></div>
               <div class="flex flex-wrap items-center gap-2">
                 <select onchange="AdminApp.questionSubjectFilter=this.value; AdminApp.render();" class="px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold">
                   <option value="ALL">Semua Mapel</option>
                   ${subjects.map(s => `<option value="${s.id}" ${this.questionSubjectFilter === s.id ? 'selected' : ''}>${UI.escapeHtml(s.name)}</option>`).join('')}
                 </select>
-                <button onclick="AdminApp.openAddQuestionModal()" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center gap-1.5"><i data-lucide="plus-circle" class="w-4 h-4"></i> Tambah Soal</button>
+                <button onclick="AdminApp.openImportWordModal()" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs flex items-center gap-1.5"><i data-lucide="file-text" class="w-4 h-4"></i> Impor Word (.docx)</button>
+                <button onclick="AdminApp.openAddQuestionModal()" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center gap-1.5"><i data-lucide="plus-circle" class="w-4 h-4"></i> Tambah Soal Manual</button>
               </div>
             </div>
             <div class="space-y-3">
               ${list.length === 0
-                ? `<div class="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-400">Belum ada butir soal.</div>`
+                ? `<div class="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-400">Belum ada butir soal. Gunakan <strong>Tambah Soal Manual</strong> atau <strong>Impor Word (.docx)</strong>.</div>`
                 : list.map((q, idx) => {
                   const keys = q.options.E ? ['A','B','C','D','E'] : ['A','B','C','D'];
                   return `
                     <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 space-y-3">
                       <div class="flex items-center justify-between gap-2">
-                        <span class="px-2.5 py-1 rounded-lg bg-blue-50 text-blue-700 font-bold text-xs">${UI.escapeHtml(q.subjectName)}</span>
+                        <div class="flex items-center gap-2">
+                          <span class="px-2.5 py-1 rounded-lg bg-blue-50 text-blue-700 font-bold text-xs">${UI.escapeHtml(q.subjectName)}</span>
+                          ${q.image ? `<span class="px-2 py-0.5 rounded-lg bg-purple-50 text-purple-700 font-semibold text-[11px] flex items-center gap-1"><i data-lucide="image" class="w-3 h-3"></i> Bergambar</span>` : ''}
+                        </div>
                         <div class="flex items-center gap-2">
                           <span class="px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-800 font-bold text-xs">Kunci: ${q.correct}</span>
                           <button onclick="AdminApp.deleteQuestion('${q.id}')" class="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
                         </div>
                       </div>
-                      <p class="font-semibold text-navy-900 text-sm">${idx + 1}. ${UI.escapeHtml(q.text)}</p>
+                      <p class="font-semibold text-navy-900 text-sm whitespace-pre-line">${idx + 1}. ${UI.escapeHtml(q.text)}</p>
+                      ${q.image ? `<div class="pt-1"><img src="${q.image}" alt="Gambar Soal" class="max-h-52 rounded-xl border border-slate-200 object-contain bg-slate-50 p-1" /></div>` : ''}
                       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-${keys.length} gap-2 text-xs">
                         ${keys.map(k => `<div class="p-2 rounded-lg border ${q.correct === k ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-semibold' : 'bg-slate-50 border-slate-200 text-slate-600'}"><strong>${k}.</strong> ${UI.escapeHtml(q.options[k])}</div>`).join('')}
                       </div>
@@ -2126,21 +2777,53 @@
       },
 
       pageResults() {
-        const finished = Store.bySchool('examSessions', this.selectedSchoolId).filter(s => s.status === 'Selesai');
+        const allFinished = Store.bySchool('examSessions', this.selectedSchoolId).filter(s => s.status === 'Selesai');
+        const finished = this.getFilteredFinishedResults();
+        const classNames = Array.from(new Set([
+          ...Store.bySchool('classes', this.selectedSchoolId).map(c => c.name),
+          ...allFinished.map(s => s.className).filter(Boolean)
+        ])).sort();
+        const exams = Store.bySchool('exams', this.selectedSchoolId);
+
         return `
           <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
             <div class="p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-              <div><h3 class="font-bold text-navy-900">Rekapitulasi Hasil Ujian</h3><p class="text-xs text-slate-500">${finished.length} peserta telah menyelesaikan ujian</p></div>
-              <button onclick="AdminApp.exportResultsCSV()" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs flex items-center gap-1.5"><i data-lucide="download" class="w-4 h-4"></i> Ekspor CSV</button>
+              <div>
+                <h3 class="font-bold text-navy-900">Rekapitulasi Hasil Ujian Per Kelas</h3>
+                <p class="text-xs text-slate-500">Menampilkan ${finished.length} dari ${allFinished.length} hasil peserta selesai</p>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <select onchange="AdminApp.resultClassFilter=this.value; AdminApp.render();" class="px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold">
+                  <option value="ALL">Semua Kelas (Multi-Sheet Excel)</option>
+                  ${classNames.map(c => `<option value="${UI.escapeHtml(c)}" ${this.resultClassFilter === c ? 'selected' : ''}>Kelas ${UI.escapeHtml(c)}</option>`).join('')}
+                </select>
+                <select onchange="AdminApp.resultExamFilter=this.value; AdminApp.render();" class="px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold max-w-[180px]">
+                  <option value="ALL">Semua Ujian</option>
+                  ${exams.map(e => `<option value="${e.id}" ${this.resultExamFilter === e.id ? 'selected' : ''}>${UI.escapeHtml(e.title)}</option>`).join('')}
+                </select>
+                <button onclick="AdminApp.exportResultsExcel()" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs flex items-center gap-1.5">
+                  <i data-lucide="file-spreadsheet" class="w-4 h-4"></i> Ekspor Excel (.xlsx)
+                </button>
+                <button onclick="AdminApp.exportResultsCSV()" class="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-navy-900 font-semibold text-xs flex items-center gap-1.5">
+                  <i data-lucide="download" class="w-4 h-4"></i> CSV
+                </button>
+              </div>
             </div>
             <div class="overflow-x-auto">
               <table class="w-full text-left text-sm">
                 <thead class="bg-slate-50 text-xs uppercase text-slate-500 border-b border-slate-200">
-                  <tr><th class="px-5 py-3">Nama Siswa</th><th class="px-5 py-3">Kelas</th><th class="px-5 py-3">Ujian</th><th class="px-5 py-3">Dijawab</th><th class="px-5 py-3">Nilai</th></tr>
+                  <tr><th class="px-5 py-3">Nama Siswa</th><th class="px-5 py-3">NIS</th><th class="px-5 py-3">Kelas</th><th class="px-5 py-3">Ujian</th><th class="px-5 py-3">Dijawab</th><th class="px-5 py-3">Nilai</th></tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">
-                  ${finished.length === 0 ? `<tr><td colspan="5" class="px-5 py-10 text-center text-xs text-slate-400">Belum ada hasil ujian yang masuk.</td></tr>` : finished.map(s => `
-                    <tr><td class="px-5 py-3.5 font-semibold text-navy-900">${UI.escapeHtml(s.studentName)}</td><td class="px-5 py-3.5">${UI.escapeHtml(s.className)}</td><td class="px-5 py-3.5 text-xs text-slate-600">${UI.escapeHtml(s.examTitle)}</td><td class="px-5 py-3.5">${s.answeredCount}/${s.totalQuestions}</td><td class="px-5 py-3.5"><span class="px-3 py-1 rounded-lg bg-blue-50 text-blue-700 font-extrabold">${s.score}</span></td></tr>
+                  ${finished.length === 0 ? `<tr><td colspan="6" class="px-5 py-10 text-center text-xs text-slate-400">Belum ada hasil ujian pada filter kelas/ujian yang dipilih.</td></tr>` : finished.map(s => `
+                    <tr class="hover:bg-slate-50/70">
+                      <td class="px-5 py-3.5 font-semibold text-navy-900">${UI.escapeHtml(s.studentName)}</td>
+                      <td class="px-5 py-3.5 font-mono text-xs text-slate-500">${UI.escapeHtml(s.nis)}</td>
+                      <td class="px-5 py-3.5"><span class="px-2.5 py-0.5 rounded-lg bg-slate-100 text-navy-800 font-semibold text-xs">${UI.escapeHtml(s.className)}</span></td>
+                      <td class="px-5 py-3.5 text-xs text-slate-600">${UI.escapeHtml(s.examTitle)}</td>
+                      <td class="px-5 py-3.5">${s.answeredCount}/${s.totalQuestions}</td>
+                      <td class="px-5 py-3.5"><span class="px-3 py-1 rounded-lg bg-blue-50 text-blue-700 font-extrabold">${s.score}</span></td>
+                    </tr>
                   `).join('')}
                 </tbody>
               </table>
