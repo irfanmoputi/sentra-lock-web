@@ -39,28 +39,19 @@
     };
   </script>
 
-  <!-- Lucide Icons CDN -->
+  <!-- Lucide Icons & Supabase JS SDK v2 -->
   <script src="https://unpkg.com/lucide@latest"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 
   <style>
     html, body {
       font-family: 'Inter', system-ui, sans-serif;
       -webkit-tap-highlight-color: transparent;
     }
-    .custom-scroll::-webkit-scrollbar {
-      width: 6px;
-      height: 6px;
-    }
-    .custom-scroll::-webkit-scrollbar-track {
-      background: transparent;
-    }
-    .custom-scroll::-webkit-scrollbar-thumb {
-      background: #cbd5e1;
-      border-radius: 9999px;
-    }
-    .custom-scroll::-webkit-scrollbar-thumb:hover {
-      background: #94a3b8;
-    }
+    .custom-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
+    .custom-scroll::-webkit-scrollbar-track { background: transparent; }
+    .custom-scroll::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 9999px; }
+    .custom-scroll::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
   </style>
 </head>
 <body class="bg-slate-100 text-slate-800 antialiased min-h-screen flex flex-col">
@@ -79,11 +70,14 @@
   <script>
     /**
      * =========================================================================
-     * MODULE 1: MULTI-TENANT DATA SCHEMA (SEMUA JENJANG, TANPA DATA DUMMY)
-     * Setiap data (kelas, guru, mapel, siswa, soal, ujian, sesi, log, PIN Exit)
-     * terisolasi penuh berdasarkan schoolId masing-masing sekolah.
+     * KONFIGURASI SUPABASE (SUDAH TERHUBUNG KE PROYEK SUPABASE ANDA)
      * =========================================================================
      */
+    const SUPABASE_CONFIG = {
+      url: 'https://xmwhcwdnueglspuavhom.supabase.co',
+      anonKey: 'sb_publishable_TgXjgcdZ6rgc9Of79GONQQ_EgJrYGBl'
+    };
+
     const STORAGE_KEY = 'sentra_lock_cbt_v3';
     const ADMIN_AUTH_KEY = 'sentra_lock_admin_session_v3';
 
@@ -98,7 +92,7 @@
 
     const DEFAULT_STATE = {
       appName: 'Sentra Lock',
-      appVersion: '2.0.0-MultiSchool',
+      appVersion: '2.1.0-Cloud',
       superAdmin: {
         username: 'superadmin',
         password: 'super123'
@@ -118,6 +112,194 @@
 
     /**
      * =========================================================================
+     * MODULE 1: SUPABASE CLOUD & REALTIME ENGINE
+     * =========================================================================
+     */
+    const CloudDB = {
+      client: null,
+      connected: false,
+      syncTimer: null,
+      pollTimer: null,
+
+      init() {
+        const validUrl = SUPABASE_CONFIG.url && !SUPABASE_CONFIG.url.includes('YOUR_PROJECT_ID');
+        const validKey = SUPABASE_CONFIG.anonKey && !SUPABASE_CONFIG.anonKey.includes('YOUR_SUPABASE_ANON_KEY');
+        if (validUrl && validKey && window.supabase) {
+          try {
+            this.client = window.supabase.createClient(SUPABASE_CONFIG.url, SUPABASE_CONFIG.anonKey);
+            this.connected = true;
+          } catch (e) {
+            console.error('Gagal inisialisasi Supabase:', e);
+            this.connected = false;
+          }
+        }
+      },
+
+      isReady() {
+        return this.connected && !!this.client;
+      },
+
+      async pullAll(silent = false) {
+        if (!this.isReady()) return false;
+        try {
+          const [schRes, sesRes, logRes, exitRes] = await Promise.all([
+            this.client.from('sl_schools').select('*'),
+            this.client.from('sl_sessions').select('*').order('updated_at', { ascending: false }).limit(500),
+            this.client.from('sl_logs').select('*').order('created_at', { ascending: false }).limit(200),
+            this.client.from('sl_exit_auths').select('*').order('created_at', { ascending: false }).limit(200)
+          ]);
+
+          if (schRes.error) throw schRes.error;
+
+          const schools = [];
+          const classes = [];
+          const teachers = [];
+          const subjects = [];
+          const students = [];
+          const exams = [];
+          const questions = [];
+
+          (schRes.data || []).forEach(row => {
+            const b = row.data || {};
+            if (b.school) schools.push(b.school);
+            if (Array.isArray(b.classes)) classes.push(...b.classes);
+            if (Array.isArray(b.teachers)) teachers.push(...b.teachers);
+            if (Array.isArray(b.subjects)) subjects.push(...b.subjects);
+            if (Array.isArray(b.students)) students.push(...b.students);
+            if (Array.isArray(b.exams)) exams.push(...b.exams);
+            if (Array.isArray(b.questions)) questions.push(...b.questions);
+          });
+
+          Store.data.schools = schools;
+          Store.data.classes = classes;
+          Store.data.teachers = teachers;
+          Store.data.subjects = subjects;
+          Store.data.students = students;
+          Store.data.exams = exams;
+          Store.data.questions = questions;
+          Store.data.examSessions = (sesRes.data || []).map(r => r.data);
+          Store.data.securityLogs = (logRes.data || []).map(r => r.data);
+          Store.data.exitAuthorizations = (exitRes.data || []).map(r => r.data);
+
+          Store.saveLocalOnly();
+          if (!silent) UI.toast('Data berhasil disinkronkan dari Supabase Cloud.', 'success');
+          return true;
+        } catch (err) {
+          console.error('Supabase pullAll error:', err);
+          if (!silent) UI.toast('Gagal mengambil data dari Supabase. Cek URL/Key & skrip SQL.', 'danger');
+          return false;
+        }
+      },
+
+      async pushSchoolBundle(schoolId) {
+        if (!this.isReady() || !schoolId) return;
+        const school = Store.getSchool(schoolId);
+        if (!school) return;
+
+        const bundle = {
+          school,
+          classes: Store.bySchool('classes', schoolId),
+          teachers: Store.bySchool('teachers', schoolId),
+          subjects: Store.bySchool('subjects', schoolId),
+          students: Store.bySchool('students', schoolId),
+          exams: Store.bySchool('exams', schoolId),
+          questions: Store.bySchool('questions', schoolId)
+        };
+
+        const { error } = await this.client.from('sl_schools').upsert({
+          id: school.id,
+          npsn: school.npsn.toUpperCase(),
+          data: bundle,
+          updated_at: new Date().toISOString()
+        });
+        if (error) console.error('Supabase pushSchoolBundle error:', error);
+      },
+
+      schedulePushSchool(schoolId) {
+        if (!this.isReady()) return;
+        if (this.syncTimer) clearTimeout(this.syncTimer);
+        this.syncTimer = setTimeout(() => {
+          if (schoolId) {
+            this.pushSchoolBundle(schoolId);
+          } else {
+            Store.data.schools.forEach(sc => this.pushSchoolBundle(sc.id));
+          }
+        }, 350);
+      },
+
+      async upsertSession(sess) {
+        if (!this.isReady() || !sess) return;
+        await this.client.from('sl_sessions').upsert({
+          id: sess.id,
+          school_id: sess.schoolId,
+          student_id: sess.studentId,
+          exam_id: sess.examId,
+          data: sess,
+          updated_at: new Date().toISOString()
+        });
+      },
+
+      async insertLog(log) {
+        if (!this.isReady() || !log) return;
+        await this.client.from('sl_logs').upsert({
+          id: log.id,
+          school_id: log.schoolId || 'GLOBAL',
+          data: log,
+          created_at: new Date().toISOString()
+        });
+      },
+
+      canUseWebSocket() {
+        try {
+          if (typeof window.WebSocket === 'undefined') return false;
+          const host = window.location.hostname || '';
+          const proto = window.location.protocol || '';
+          if (proto === 'about:' || proto === 'blob:' || proto === 'data:' || !host) return false;
+          if (host.includes('googleusercontent') || host.includes('usercontent') || host.includes('gemini')) return false;
+          if (window.self !== window.top && !host.includes('vercel.app') && host !== 'localhost' && host !== '127.0.0.1') return false;
+          return true;
+        } catch (e) {
+          return false;
+        }
+      },
+
+      subscribeRealtime() {
+        if (!this.isReady()) return;
+        if (!this.canUseWebSocket()) {
+          // Fallback aman di pratinjau Canvas (tanpa WebSocket): sinkronisasi REST berkala
+          if (this.pollTimer) clearInterval(this.pollTimer);
+          this.pollTimer = setInterval(async () => {
+            if (AdminApp.auth && AdminApp.activeMenu === 'monitoring') {
+              await this.pullAll(true);
+              AdminApp.render();
+            }
+          }, 10000);
+          return;
+        }
+        try {
+          this.client
+            .channel('sentra-lock-admin-live')
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'sl_sessions' }, async () => {
+              await this.pullAll(true);
+              AdminApp.render();
+            })
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'sl_logs' }, async () => {
+              await this.pullAll(true);
+              AdminApp.render();
+            })
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'sl_exit_auths' }, async () => {
+              await this.pullAll(true);
+              AdminApp.render();
+            })
+            .subscribe();
+        } catch (e) {
+          console.warn('Realtime WebSocket tidak tersedia, beralih ke sinkronisasi REST.', e);
+        }
+      }
+    };
+
+    /**
+     * =========================================================================
      * MODULE 2: DATA STORE & CROSS-TAB SYNC
      * =========================================================================
      */
@@ -132,10 +314,9 @@
             if (!Array.isArray(this.data.schools)) this.data.schools = [];
           } else {
             this.data = JSON.parse(JSON.stringify(DEFAULT_STATE));
-            this.save();
+            this.saveLocalOnly();
           }
         } catch (err) {
-          console.error('Gagal memuat penyimpanan lokal:', err);
           this.data = JSON.parse(JSON.stringify(DEFAULT_STATE));
         }
 
@@ -144,19 +325,20 @@
             try {
               this.data = JSON.parse(event.newValue);
               AdminApp.render();
-            } catch (e) {
-              console.warn('Gagal sinkronisasi lintas tab:', e);
-            }
+            } catch (e) {}
           }
         });
       },
 
-      save() {
+      saveLocalOnly() {
         try {
           localStorage.setItem(STORAGE_KEY, JSON.stringify(this.data));
-        } catch (err) {
-          console.warn('Penyimpanan lokal penuh:', err);
-        }
+        } catch (err) {}
+      },
+
+      save(schoolIdToSync = null) {
+        this.saveLocalOnly();
+        CloudDB.schedulePushSchool(schoolIdToSync || AdminApp.selectedSchoolId);
       },
 
       getSchool(schoolId) {
@@ -170,31 +352,41 @@
         return list.filter(item => item.schoolId === schoolId);
       },
 
-      resetAllData() {
+      async resetAllData() {
         this.data = JSON.parse(JSON.stringify(DEFAULT_STATE));
-        this.save();
+        this.saveLocalOnly();
+        if (CloudDB.isReady()) {
+          await Promise.all([
+            CloudDB.client.from('sl_schools').delete().neq('id', ''),
+            CloudDB.client.from('sl_sessions').delete().neq('id', ''),
+            CloudDB.client.from('sl_logs').delete().neq('id', ''),
+            CloudDB.client.from('sl_exit_auths').delete().neq('id', '')
+          ]);
+        }
         UI.toast('Seluruh data Multi-Sekolah Sentra Lock telah dikosongkan.', 'info');
       },
 
       addLog(schoolId, user, type, severity, message) {
         const time = new Date().toTimeString().split(' ')[0];
-        this.data.securityLogs.unshift({
-          id: 'LOG-' + Date.now(),
+        const logObj = {
+          id: 'LOG-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5),
           schoolId: schoolId || 'GLOBAL',
           time,
           user,
           type,
           severity,
           message
-        });
+        };
+        this.data.securityLogs.unshift(logObj);
         if (this.data.securityLogs.length > 200) this.data.securityLogs.pop();
-        this.save();
+        this.saveLocalOnly();
+        CloudDB.insertLog(logObj);
       }
     };
 
     /**
      * =========================================================================
-     * MODULE 3: UI HELPERS (TOAST, MODAL, CLIPBOARD, FORMATTER)
+     * MODULE 3: UI HELPERS
      * =========================================================================
      */
     const UI = {
@@ -237,9 +429,7 @@
               <i data-lucide="x" class="w-5 h-5"></i>
             </button>
           </div>
-          <div class="p-5 overflow-y-auto custom-scroll text-sm text-slate-700">
-            ${bodyHtml}
-          </div>
+          <div class="p-5 overflow-y-auto custom-scroll text-sm text-slate-700">${bodyHtml}</div>
           ${footerHtml ? `<div class="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">${footerHtml}</div>` : ''}
         `;
         container.classList.remove('hidden');
@@ -271,11 +461,7 @@
 
       escapeHtml(str) {
         if (str === null || str === undefined) return '';
-        return String(str)
-          .replace(/&/g, '&amp;')
-          .replace(/</g, '&lt;')
-          .replace(/>/g, '&gt;')
-          .replace(/"/g, '&quot;');
+        return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
       },
 
       formatSeconds(sec) {
@@ -284,9 +470,7 @@
         const r = s % 60;
         const h = Math.floor(m / 60);
         const mm = m % 60;
-        if (h > 0) {
-          return `${String(h).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
-        }
+        if (h > 0) return `${String(h).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
         return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
       }
     };
@@ -297,9 +481,9 @@
      * =========================================================================
      */
     const AdminApp = {
-      auth: null, // { role: 'superadmin' | 'school_admin', schoolId: string | null }
-      loginTab: 'login', // 'login' | 'register'
-      selectedSchoolId: null, // Active tenant context
+      auth: null,
+      loginTab: 'login',
+      selectedSchoolId: null,
       activeMenu: 'dashboard',
       mobileSidebarOpen: false,
       liveSimEnabled: true,
@@ -329,13 +513,20 @@
         { id: 'settings', label: 'Pengaturan Sekolah', icon: 'settings' }
       ],
 
-      init() {
+      async init() {
         Store.init();
+        CloudDB.init();
+
+        if (CloudDB.isReady()) {
+          await CloudDB.pullAll(true);
+          CloudDB.subscribeRealtime();
+        }
+
         try {
           const savedAuth = sessionStorage.getItem(ADMIN_AUTH_KEY);
           if (savedAuth) {
             this.auth = JSON.parse(savedAuth);
-            this.selectedSchoolId = this.auth.schoolId || null;
+            this.selectedSchoolId = this.auth.schoolId || Store.data.schools[0]?.id || null;
             if (this.auth.role === 'school_admin' && !Store.getSchool(this.auth.schoolId)) {
               this.auth = null;
               this.selectedSchoolId = null;
@@ -365,19 +556,21 @@
         return true;
       },
 
-      // ---- AUTHENTICATION & SELF-REGISTRATION ----
       setLoginTab(tab) {
         this.loginTab = tab;
         this.render();
       },
 
-      handleAdminLogin(e) {
+      async handleAdminLogin(e) {
         e.preventDefault();
         const npsn = (document.getElementById('adm-npsn')?.value || '').trim().toUpperCase();
         const user = (document.getElementById('adm-user')?.value || '').trim().toLowerCase();
         const pass = (document.getElementById('adm-pass')?.value || '').trim();
 
-        // 1. Cek Super Admin Pusat (jika NPSN dikosongkan)
+        if (CloudDB.isReady()) {
+          await CloudDB.pullAll(true);
+        }
+
         if (!npsn) {
           if (user === Store.data.superAdmin.username.toLowerCase() && pass === Store.data.superAdmin.password) {
             this.auth = { role: 'superadmin', schoolId: null };
@@ -393,7 +586,6 @@
           return;
         }
 
-        // 2. Cek Admin Sekolah berdasarkan Kode Sekolah / NPSN
         const school = Store.data.schools.find(s => s.npsn.toUpperCase() === npsn);
         if (!school) {
           UI.toast(`Kode Sekolah / NPSN "${npsn}" belum terdaftar.`, 'danger');
@@ -417,7 +609,7 @@
         UI.toast(`Selamat datang, Admin ${school.name}`, 'success');
       },
 
-      handleRegisterSchool(e) {
+      async handleRegisterSchool(e) {
         e.preventDefault();
         const name = document.getElementById('reg-name').value.trim();
         const level = document.getElementById('reg-level').value;
@@ -430,6 +622,7 @@
           UI.toast('Kode Sekolah / NPSN minimal 4 karakter.', 'warning');
           return;
         }
+        if (CloudDB.isReady()) await CloudDB.pullAll(true);
         if (Store.data.schools.some(s => s.npsn.toUpperCase() === npsn)) {
           UI.toast(`Kode Sekolah / NPSN "${npsn}" sudah digunakan sekolah lain.`, 'danger');
           return;
@@ -455,15 +648,16 @@
         };
 
         Store.data.schools.push(newSchool);
+        Store.saveLocalOnly();
+        await CloudDB.pushSchoolBundle(newSchool.id);
         Store.addLog(newSchool.id, `Admin ${name}`, 'SCHOOL_REGISTERED', 'success', `Sekolah baru (${level}) terdaftar dengan NPSN ${npsn}.`);
-        Store.save();
 
         this.auth = { role: 'school_admin', schoolId: newSchool.id };
         this.selectedSchoolId = newSchool.id;
         try { sessionStorage.setItem(ADMIN_AUTH_KEY, JSON.stringify(this.auth)); } catch (err) {}
         this.activeMenu = 'dashboard';
         this.render();
-        UI.toast(`Sekolah "${name}" berhasil didaftarkan!`, 'success');
+        UI.toast(`Sekolah "${name}" berhasil didaftarkan ke Cloud!`, 'success');
       },
 
       switchSchoolContext(schoolId) {
@@ -496,15 +690,14 @@
       confirmResetAllData() {
         UI.openModal(
           'Kosongkan Semua Data?',
-          `<p class="text-sm text-slate-600">Tindakan ini akan menghapus seluruh data sekolah, siswa, soal, ujian, hasil, dan PIN keluar yang tersimpan di perangkat ini.</p>`,
+          `<p class="text-sm text-slate-600">Tindakan ini akan menghapus seluruh data sekolah, siswa, soal, ujian, hasil, dan PIN keluar di lokal maupun Supabase Cloud.</p>`,
           `
             <button onclick="UI.closeModal()" class="px-4 py-2 rounded-xl bg-slate-200 text-slate-700 font-semibold text-xs">Batal</button>
-            <button onclick="UI.closeModal(); Store.resetAllData(); AdminApp.confirmLogout();" class="px-4 py-2 rounded-xl bg-rose-600 text-white font-bold text-xs">Ya, Kosongkan Semua</button>
+            <button onclick="UI.closeModal(); Store.resetAllData().then(() => AdminApp.confirmLogout());" class="px-4 py-2 rounded-xl bg-rose-600 text-white font-bold text-xs">Ya, Kosongkan Semua</button>
           `
         );
       },
 
-      // ---- NAVIGATION & LIVE TIMER ----
       setMenu(menu) {
         this.activeMenu = menu;
         this.mobileSidebarOpen = false;
@@ -538,7 +731,6 @@
         }, 3000);
       },
 
-      // ---- SUPER ADMIN: MANAJEMEN SEKOLAH ----
       openAddSchoolModal() {
         UI.openModal(
           'Tambah Sekolah / Institusi Baru',
@@ -583,7 +775,7 @@
         );
       },
 
-      saveNewSchoolFromModal(e) {
+      async saveNewSchoolFromModal(e) {
         e.preventDefault();
         const npsn = document.getElementById('ms-npsn').value.trim().toUpperCase().replace(/\s+/g, '');
         if (Store.data.schools.some(s => s.npsn.toUpperCase() === npsn)) {
@@ -610,7 +802,7 @@
         };
         Store.data.schools.push(school);
         this.selectedSchoolId = school.id;
-        Store.save();
+        Store.save(school.id);
         UI.closeModal();
         this.render();
         UI.toast(`Sekolah "${school.name}" (${school.level}) berhasil ditambahkan.`, 'success');
@@ -620,12 +812,11 @@
         const s = Store.getSchool(schoolId);
         if (!s) return;
         s.active = !s.active;
-        Store.save();
+        Store.save(schoolId);
         this.render();
         UI.toast(`Status ${s.name}: ${s.active ? 'Aktif' : 'Nonaktif'}.`, 'info');
       },
 
-      // ---- CRUD: STUDENTS ----
       openAddStudentModal() {
         if (!this.requireSchoolSelected()) return;
         const classes = Store.bySchool('classes', this.selectedSchoolId);
@@ -687,7 +878,7 @@
           password: document.getElementById('ns-pass').value.trim(),
           status: 'Aktif'
         });
-        Store.save();
+        Store.save(this.selectedSchoolId);
         UI.closeModal();
         this.render();
         UI.toast('Peserta didik baru berhasil ditambahkan.', 'success');
@@ -695,12 +886,11 @@
 
       deleteStudent(id) {
         Store.data.students = Store.data.students.filter(s => s.id !== id);
-        Store.save();
+        Store.save(this.selectedSchoolId);
         this.render();
         UI.toast('Data siswa dihapus.', 'info');
       },
 
-      // ---- CRUD: CLASSES, TEACHERS, SUBJECTS ----
       openAddClassModal() {
         if (!this.requireSchoolSelected()) return;
         UI.openModal(
@@ -709,7 +899,7 @@
             <form id="form-add-class" onsubmit="AdminApp.saveNewClass(event)" class="space-y-3">
               <div>
                 <label class="block text-xs font-semibold text-slate-600 mb-1">Nama Kelas / Tingkat</label>
-                <input id="nc-name" required placeholder="Contoh: VI A / IX B / XII TKJ 1 / Sem 3" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
+                <input id="nc-name" required placeholder="Contoh: VI A / IX B / XII TKJ 1" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
               </div>
               <div>
                 <label class="block text-xs font-semibold text-slate-600 mb-1">Wali Kelas / Pembimbing</label>
@@ -737,7 +927,7 @@
           waliKelas: document.getElementById('nc-wali').value.trim(),
           totalStudents: parseInt(document.getElementById('nc-total').value, 10) || 30
         });
-        Store.save();
+        Store.save(this.selectedSchoolId);
         UI.closeModal();
         this.render();
         UI.toast('Kelas baru ditambahkan.', 'success');
@@ -785,7 +975,7 @@
           nip: document.getElementById('nt-nip').value.trim(),
           subject: document.getElementById('nt-sub').value
         });
-        Store.save();
+        Store.save(this.selectedSchoolId);
         UI.closeModal();
         this.render();
         UI.toast('Data guru/pengampu ditambahkan.', 'success');
@@ -827,13 +1017,12 @@
           name: document.getElementById('nsub-name').value.trim(),
           kkm: parseInt(document.getElementById('nsub-kkm').value, 10) || 75
         });
-        Store.save();
+        Store.save(this.selectedSchoolId);
         UI.closeModal();
         this.render();
         UI.toast('Mata pelajaran baru ditambahkan.', 'success');
       },
 
-      // ---- CRUD: QUESTIONS (SUPPORT 4 OPSI SD/SMP & 5 OPSI SMA/SMK/PT) ----
       openAddQuestionModal() {
         if (!this.requireSchoolSelected()) return;
         const subjects = Store.bySchool('subjects', this.selectedSchoolId);
@@ -861,7 +1050,7 @@
                 <input id="nq-b" required placeholder="Opsi B (Wajib)" class="px-3 py-2 rounded-xl border border-slate-300 text-xs" />
                 <input id="nq-c" required placeholder="Opsi C (Wajib)" class="px-3 py-2 rounded-xl border border-slate-300 text-xs" />
                 <input id="nq-d" required placeholder="Opsi D (Wajib)" class="px-3 py-2 rounded-xl border border-slate-300 text-xs" />
-                <input id="nq-e" placeholder="Opsi E (Opsional — kosongkan untuk jenjang SD/SMP)" class="px-3 py-2 rounded-xl border border-slate-300 text-xs sm:col-span-2" />
+                <input id="nq-e" placeholder="Opsi E (Opsional — kosongkan untuk SD/SMP)" class="px-3 py-2 rounded-xl border border-slate-300 text-xs sm:col-span-2" />
               </div>
               <div>
                 <label class="block text-xs font-semibold text-slate-600 mb-1">Kunci Jawaban</label>
@@ -902,7 +1091,7 @@
           },
           correct
         });
-        Store.save();
+        Store.save(this.selectedSchoolId);
         UI.closeModal();
         this.render();
         UI.toast('Soal baru berhasil disimpan ke Bank Soal.', 'success');
@@ -910,12 +1099,11 @@
 
       deleteQuestion(id) {
         Store.data.questions = Store.data.questions.filter(q => q.id !== id);
-        Store.save();
+        Store.save(this.selectedSchoolId);
         this.render();
         UI.toast('Soal dihapus.', 'info');
       },
 
-      // ---- CRUD: EXAMS & SCHEDULES ----
       openAddExamModal() {
         if (!this.requireSchoolSelected()) return;
         const subjects = Store.bySchool('subjects', this.selectedSchoolId);
@@ -1012,7 +1200,7 @@
           shuffleOptions: document.getElementById('ne-shuf-o').checked,
           active: document.getElementById('ne-active').checked
         });
-        Store.save();
+        Store.save(this.selectedSchoolId);
         UI.closeModal();
         this.render();
         UI.toast('Paket ujian baru berhasil dibuat.', 'success');
@@ -1060,7 +1248,7 @@
         exam.startTime = document.getElementById('es-start').value;
         exam.endTime = document.getElementById('es-end').value;
         exam.durationMinutes = parseInt(document.getElementById('es-dur').value, 10) || exam.durationMinutes;
-        Store.save();
+        Store.save(exam.schoolId);
         UI.closeModal();
         this.render();
         UI.toast('Jadwal ujian diperbarui.', 'success');
@@ -1070,7 +1258,7 @@
         const exam = Store.data.exams.find(e => e.id === examId);
         if (!exam) return;
         exam.active = !exam.active;
-        Store.save();
+        Store.save(exam.schoolId);
         this.render();
         UI.toast(`Ujian ${exam.active ? 'diaktifkan' : 'dinonaktifkan'}.`, 'info');
       },
@@ -1079,31 +1267,32 @@
         const exam = Store.data.exams.find(e => e.id === examId);
         if (!exam) return;
         exam.token = Math.random().toString(36).substring(2, 8).toUpperCase();
-        Store.save();
+        Store.save(exam.schoolId);
         this.render();
         UI.toast(`Token baru: ${exam.token}`, 'success');
       },
 
-      // ---- MONITORING ----
-      recoverSessionConnection(sessionId) {
+      async recoverSessionConnection(sessionId) {
         const s = Store.data.examSessions.find(x => x.id === sessionId);
         if (!s) return;
         s.status = 'Mengerjakan';
         s.connection = 'Online';
+        Store.saveLocalOnly();
+        await CloudDB.upsertSession(s);
         Store.addLog(s.schoolId, s.studentName, 'SESSION_RECOVERED', 'info', 'Admin memulihkan sesi peserta yang sempat terputus.');
-        Store.save();
         this.render();
         UI.toast(`Sesi ${s.studentName} berhasil dipulihkan.`, 'success');
       },
 
-      forceFinishSession(sessionId) {
+      async forceFinishSession(sessionId) {
         const s = Store.data.examSessions.find(x => x.id === sessionId);
         if (!s) return;
         s.status = 'Selesai';
         s.remainingSeconds = 0;
         s.score = s.score !== null ? s.score : Math.round((s.answeredCount / Math.max(1, s.totalQuestions)) * 100);
+        Store.saveLocalOnly();
+        await CloudDB.upsertSession(s);
         Store.addLog(s.schoolId, s.studentName, 'ADMIN_FORCE_SUBMIT', 'warning', 'Sesi diakhiri paksa oleh Admin melalui Dashboard Monitoring.');
-        Store.save();
         this.render();
         UI.toast(`Sesi ${s.studentName} telah diakhiri.`, 'warning');
       },
@@ -1126,8 +1315,7 @@
         );
       },
 
-      // ---- PER-SCHOOL 6-DIGIT EXIT PIN & SETTINGS ----
-      generateExitPin6Digit() {
+      async generateExitPin6Digit() {
         if (!this.requireSchoolSelected()) return;
         const school = this.getActiveSchool();
         const pin = String(Math.floor(100000 + Math.random() * 900000));
@@ -1137,19 +1325,21 @@
         school.exitPinGeneratedAt = timestamp;
         school.pinAttempts = 0;
         school.pinLockedUntil = 0;
+        Store.saveLocalOnly();
+        await CloudDB.pushSchoolBundle(school.id);
         Store.addLog(school.id, `Admin ${school.name}`, 'PIN_GENERATED', 'info', `PIN Keluar 6 digit baru diterbitkan pada ${timestamp}.`);
-        Store.save();
         this.render();
         UI.toast(`PIN Keluar 6 digit untuk ${school.name}: ${pin}`, 'success');
       },
 
-      revokeExitPin() {
+      async revokeExitPin() {
         if (!this.requireSchoolSelected()) return;
         const school = this.getActiveSchool();
         school.exitPin = '';
         school.exitPinGeneratedAt = null;
+        Store.saveLocalOnly();
+        await CloudDB.pushSchoolBundle(school.id);
         Store.addLog(school.id, `Admin ${school.name}`, 'PIN_REVOKED', 'warning', 'PIN Keluar dinonaktifkan oleh Admin.');
-        Store.save();
         this.render();
         UI.toast('PIN Keluar telah dinonaktifkan.', 'info');
       },
@@ -1159,7 +1349,7 @@
         if (!this.requireSchoolSelected()) return;
         const school = this.getActiveSchool();
         school.maxPinAttempts = parseInt(document.getElementById('cfg-max-try')?.value, 10) || 3;
-        Store.save();
+        Store.save(school.id);
         this.render();
         UI.toast('Batas percobaan PIN berhasil diperbarui.', 'success');
       },
@@ -1174,7 +1364,7 @@
         school.allowShowScoreAfterSubmit = document.getElementById('set-show-score').checked;
         const newAdmPass = document.getElementById('set-admin-pass')?.value.trim();
         if (newAdmPass) school.adminPassword = newAdmPass;
-        Store.save();
+        Store.save(school.id);
         this.render();
         UI.toast('Pengaturan sekolah berhasil disimpan.', 'success');
       },
@@ -1183,9 +1373,7 @@
         try {
           const finished = Store.bySchool('examSessions', this.selectedSchoolId).filter(s => s.status === 'Selesai');
           const rows = [['Nama Siswa', 'NIS', 'Kelas', 'Ujian', 'Terjawab', 'Total Soal', 'Nilai']];
-          finished.forEach(s => {
-            rows.push([s.studentName, s.nis, s.className, s.examTitle, s.answeredCount, s.totalQuestions, s.score]);
-          });
+          finished.forEach(s => rows.push([s.studentName, s.nis, s.className, s.examTitle, s.answeredCount, s.totalQuestions, s.score]));
           const csv = rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n');
           const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
           const url = URL.createObjectURL(blob);
@@ -1200,19 +1388,15 @@
         }
       },
 
-      // ---- RENDER ENGINE ----
       render() {
         const root = document.getElementById('admin-root');
         if (!root) return;
-        if (!this.auth) {
-          root.innerHTML = this.renderLogin();
-        } else {
-          root.innerHTML = this.renderShell();
-        }
+        root.innerHTML = !this.auth ? this.renderLogin() : this.renderShell();
         lucide.createIcons();
       },
 
       renderLogin() {
+        const cloudOk = CloudDB.isReady();
         return `
           <div class="flex-1 bg-gradient-to-br from-navy-950 via-navy-900 to-navy-800 flex items-center justify-center p-4 sm:p-6">
             <div class="w-full max-w-md bg-white rounded-3xl shadow-2xl border border-white/10 overflow-hidden">
@@ -1221,12 +1405,13 @@
                   <i data-lucide="shield-check" class="w-8 h-8 text-white"></i>
                 </div>
                 <div>
-                  <span class="inline-block px-2.5 py-0.5 rounded-full bg-blue-500/20 border border-blue-400/30 text-[10px] font-bold text-blue-300 uppercase tracking-wider mb-1">Platform Ujian Multi-Sekolah (Semua Jenjang)</span>
+                  <span class="inline-block px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider mb-1 ${cloudOk ? 'bg-emerald-500/20 border border-emerald-400/30 text-emerald-300' : 'bg-amber-500/20 border border-amber-400/30 text-amber-300'}">
+                    ${cloudOk ? 'Supabase Cloud Terhubung' : 'Mode Lokal (Isi SUPABASE_CONFIG)'}
+                  </span>
                   <h1 class="text-xl font-extrabold tracking-wide">SENTRA LOCK</h1>
                 </div>
               </div>
 
-              <!-- Tabs -->
               <div class="grid grid-cols-2 border-b border-slate-200 bg-slate-50 text-xs font-bold">
                 <button onclick="AdminApp.setLoginTab('login')" class="py-3.5 transition ${this.loginTab === 'login' ? 'bg-white text-blue-700 border-b-2 border-blue-600' : 'text-slate-500 hover:text-navy-900'}">
                   Masuk Panel Admin
@@ -1279,24 +1464,24 @@
                       <div>
                         <label class="block text-xs font-bold text-navy-900 mb-1">Kode Sekolah / NPSN</label>
                         <input id="reg-npsn" required placeholder="Contoh: 40501234"
-                          class="w-full px-3 py-2.5 rounded-xl border border-slate-300 text-sm font-mono uppercase" />
+                          class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm font-mono uppercase" />
                       </div>
                     </div>
                     <div>
                       <label class="block text-xs font-bold text-navy-900 mb-1">Alamat Sekolah (Opsional)</label>
                       <input id="reg-addr" placeholder="Kota / Kabupaten"
-                        class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm" />
+                        class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
                     </div>
                     <div class="grid grid-cols-2 gap-3 pt-1">
                       <div>
                         <label class="block text-xs font-bold text-navy-900 mb-1">Username Admin</label>
                         <input id="reg-user" required placeholder="admin"
-                          class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
+                          class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
                       </div>
                       <div>
                         <label class="block text-xs font-bold text-navy-900 mb-1">Password Admin</label>
                         <input id="reg-pass" type="password" required placeholder="******"
-                          class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
+                          class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
                       </div>
                     </div>
                     <button type="submit" class="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm shadow-lg shadow-emerald-600/20 transition mt-1">
@@ -1315,6 +1500,7 @@
         const currentMenuObj = menus.find(m => m.id === this.activeMenu) || menus[0];
         const activeSchool = this.getActiveSchool();
         const isSuper = this.auth?.role === 'superadmin';
+        const cloudOk = CloudDB.isReady();
 
         return `
           <div class="flex-1 flex bg-slate-100 min-h-screen relative">
@@ -1377,16 +1563,23 @@
                   </div>
                 </div>
 
-                <div class="flex items-center gap-2.5 shrink-0">
+                <div class="flex items-center gap-2 shrink-0">
+                  <button onclick="CloudDB.pullAll(false).then(() => AdminApp.render())"
+                    class="px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 border ${cloudOk ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100' : 'bg-amber-50 text-amber-800 border-amber-200'}"
+                    title="${cloudOk ? 'Klik untuk sinkronisasi manual dari Supabase' : 'Isi SUPABASE_CONFIG di kode agar sinkron lintas perangkat'}">
+                    <i data-lucide="${cloudOk ? 'cloud' : 'cloud-off'}" class="w-3.5 h-3.5"></i>
+                    <span class="hidden sm:inline">${cloudOk ? 'Supabase Cloud' : 'Mode Lokal'}</span>
+                  </button>
+
                   ${isSuper ? `
-                    <select onchange="AdminApp.switchSchoolContext(this.value)" class="px-3 py-1.5 rounded-xl border border-slate-300 bg-slate-50 text-xs font-semibold text-navy-900 max-w-[220px]">
+                    <select onchange="AdminApp.switchSchoolContext(this.value)" class="px-3 py-1.5 rounded-xl border border-slate-300 bg-slate-50 text-xs font-semibold text-navy-900 max-w-[200px]">
                       <option value="">Semua Sekolah (${Store.data.schools.length})</option>
                       ${Store.data.schools.map(sc => `
                         <option value="${sc.id}" ${this.selectedSchoolId === sc.id ? 'selected' : ''}>[${sc.level}] ${UI.escapeHtml(sc.name)}</option>
                       `).join('')}
                     </select>
                   ` : `
-                    <button onclick="UI.copyText('${activeSchool?.npsn || ''}')" class="px-3 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-bold flex items-center gap-1.5" title="Salin Kode Sekolah untuk dibagikan ke siswa">
+                    <button onclick="UI.copyText('${activeSchool?.npsn || ''}')" class="px-3 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-bold flex items-center gap-1.5">
                       <i data-lucide="copy" class="w-3.5 h-3.5"></i> NPSN: ${UI.escapeHtml(activeSchool?.npsn || '-')}
                     </button>
                   `}
@@ -1423,9 +1616,7 @@
       },
 
       pageSchools() {
-        const list = Store.data.schools.filter(s =>
-          this.schoolLevelFilter === 'ALL' || s.level === this.schoolLevelFilter
-        );
+        const list = Store.data.schools.filter(s => this.schoolLevelFilter === 'ALL' || s.level === this.schoolLevelFilter);
         return `
           <div class="space-y-4">
             <div class="flex flex-wrap items-center justify-between gap-3">
@@ -1443,39 +1634,29 @@
                 </button>
               </div>
             </div>
-
             ${list.length === 0
               ? `<div class="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-400">Belum ada sekolah terdaftar. Klik <strong>Tambah Sekolah</strong> untuk mendaftarkan sekolah pertama.</div>`
               : `<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                  ${list.map(sc => {
-                    const stuCount = Store.bySchool('students', sc.id).length;
-                    const exmCount = Store.bySchool('exams', sc.id).length;
-                    return `
-                      <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 flex flex-col justify-between space-y-4">
-                        <div class="space-y-1.5">
-                          <div class="flex items-center justify-between gap-2">
-                            <span class="px-2.5 py-0.5 rounded-lg bg-blue-50 text-blue-700 font-bold text-[11px]">${UI.escapeHtml(sc.level)}</span>
-                            <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${sc.active ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'}">${sc.active ? 'AKTIF' : 'NONAKTIF'}</span>
-                          </div>
-                          <h4 class="font-extrabold text-navy-900 text-base">${UI.escapeHtml(sc.name)}</h4>
-                          <p class="text-xs text-slate-500 font-mono">NPSN / Kode: <strong class="text-navy-800">${UI.escapeHtml(sc.npsn)}</strong></p>
-                          ${sc.address ? `<p class="text-xs text-slate-400">${UI.escapeHtml(sc.address)}</p>` : ''}
+                  ${list.map(sc => `
+                    <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 flex flex-col justify-between space-y-4">
+                      <div class="space-y-1.5">
+                        <div class="flex items-center justify-between gap-2">
+                          <span class="px-2.5 py-0.5 rounded-lg bg-blue-50 text-blue-700 font-bold text-[11px]">${UI.escapeHtml(sc.level)}</span>
+                          <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${sc.active ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'}">${sc.active ? 'AKTIF' : 'NONAKTIF'}</span>
                         </div>
-                        <div class="grid grid-cols-2 gap-2 text-xs bg-slate-50 p-3 rounded-xl border border-slate-200">
-                          <div><span class="text-slate-400 block">Siswa</span><strong class="text-navy-900">${stuCount}</strong></div>
-                          <div><span class="text-slate-400 block">Paket Ujian</span><strong class="text-navy-900">${exmCount}</strong></div>
-                        </div>
-                        <div class="flex items-center gap-2">
-                          <button onclick="AdminApp.switchSchoolContext('${sc.id}'); AdminApp.setMenu('dashboard');" class="flex-1 py-2 rounded-xl bg-navy-800 hover:bg-navy-900 text-white font-bold text-xs">
-                            Kelola Sekolah
-                          </button>
-                          <button onclick="AdminApp.toggleSchoolActive('${sc.id}')" class="px-3 py-2 rounded-xl border text-xs font-bold ${sc.active ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'}">
-                            ${sc.active ? 'Nonaktifkan' : 'Aktifkan'}
-                          </button>
-                        </div>
+                        <h4 class="font-extrabold text-navy-900 text-base">${UI.escapeHtml(sc.name)}</h4>
+                        <p class="text-xs text-slate-500 font-mono">NPSN / Kode: <strong class="text-navy-800">${UI.escapeHtml(sc.npsn)}</strong></p>
                       </div>
-                    `;
-                  }).join('')}
+                      <div class="grid grid-cols-2 gap-2 text-xs bg-slate-50 p-3 rounded-xl border border-slate-200">
+                        <div><span class="text-slate-400 block">Siswa</span><strong class="text-navy-900">${Store.bySchool('students', sc.id).length}</strong></div>
+                        <div><span class="text-slate-400 block">Paket Ujian</span><strong class="text-navy-900">${Store.bySchool('exams', sc.id).length}</strong></div>
+                      </div>
+                      <div class="flex items-center gap-2">
+                        <button onclick="AdminApp.switchSchoolContext('${sc.id}'); AdminApp.setMenu('dashboard');" class="flex-1 py-2 rounded-xl bg-navy-800 hover:bg-navy-900 text-white font-bold text-xs">Kelola Sekolah</button>
+                        <button onclick="AdminApp.toggleSchoolActive('${sc.id}')" class="px-3 py-2 rounded-xl border text-xs font-bold ${sc.active ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'}">${sc.active ? 'Nonaktifkan' : 'Aktifkan'}</button>
+                      </div>
+                    </div>
+                  `).join('')}
                 </div>`
             }
           </div>
@@ -1511,9 +1692,7 @@
           <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3.5">
             ${stats.slice(0, 6).map(st => `
               <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm">
-                <div class="w-9 h-9 rounded-xl ${st.bg} flex items-center justify-center mb-3">
-                  <i data-lucide="${st.icon}" class="w-5 h-5"></i>
-                </div>
+                <div class="w-9 h-9 rounded-xl ${st.bg} flex items-center justify-center mb-3"><i data-lucide="${st.icon}" class="w-5 h-5"></i></div>
                 <div class="text-2xl font-extrabold text-navy-900">${st.val}</div>
                 <div class="text-xs font-medium text-slate-500 mt-0.5">${st.label}</div>
               </div>
@@ -1572,51 +1751,31 @@
       pageStudents() {
         const all = Store.bySchool('students', this.selectedSchoolId);
         const q = this.studentSearch.trim().toLowerCase();
-        const list = all.filter(s =>
-          !q || s.name.toLowerCase().includes(q) || s.nis.includes(q) || s.className.toLowerCase().includes(q)
-        );
+        const list = all.filter(s => !q || s.name.toLowerCase().includes(q) || s.nis.includes(q) || s.className.toLowerCase().includes(q));
         return `
           <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
             <div class="p-4 sm:p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h3 class="font-bold text-navy-900">Daftar Peserta Didik</h3>
-                <p class="text-xs text-slate-500">Menampilkan ${list.length} dari ${all.length} peserta</p>
-              </div>
+              <div><h3 class="font-bold text-navy-900">Daftar Peserta Didik</h3><p class="text-xs text-slate-500">Menampilkan ${list.length} dari ${all.length} peserta</p></div>
               <div class="flex flex-wrap items-center gap-2">
-                <input type="text" value="${UI.escapeHtml(this.studentSearch)}"
-                  oninput="AdminApp.studentSearch=this.value; AdminApp.render();"
-                  placeholder="Cari nama / NIS / kelas..."
-                  class="px-3.5 py-2 rounded-xl border border-slate-300 text-xs w-48 sm:w-56 outline-none focus:border-blue-600" />
-                <button onclick="AdminApp.openAddStudentModal()" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center gap-1.5">
-                  <i data-lucide="user-plus" class="w-4 h-4"></i> Tambah Siswa
-                </button>
+                <input type="text" value="${UI.escapeHtml(this.studentSearch)}" oninput="AdminApp.studentSearch=this.value; AdminApp.render();" placeholder="Cari nama / NIS / kelas..." class="px-3.5 py-2 rounded-xl border border-slate-300 text-xs w-48 sm:w-56 outline-none focus:border-blue-600" />
+                <button onclick="AdminApp.openAddStudentModal()" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center gap-1.5"><i data-lucide="user-plus" class="w-4 h-4"></i> Tambah Siswa</button>
               </div>
             </div>
             <div class="overflow-x-auto">
               <table class="w-full text-left text-sm">
                 <thead class="bg-slate-50 text-slate-500 text-xs uppercase border-b border-slate-200">
-                  <tr>
-                    <th class="px-5 py-3">Nama Peserta</th>
-                    <th class="px-5 py-3">NIS / NISN</th>
-                    <th class="px-5 py-3">Kelas</th>
-                    <th class="px-5 py-3">Status</th>
-                    <th class="px-5 py-3 text-right">Aksi</th>
-                  </tr>
+                  <tr><th class="px-5 py-3">Nama Peserta</th><th class="px-5 py-3">NIS / NISN</th><th class="px-5 py-3">Kelas</th><th class="px-5 py-3">Status</th><th class="px-5 py-3 text-right">Aksi</th></tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">
                   ${list.length === 0
-                    ? `<tr><td colspan="5" class="px-5 py-10 text-center text-xs text-slate-400">Belum ada data siswa. Klik <strong>Tambah Siswa</strong> untuk menambahkan peserta ujian.</td></tr>`
+                    ? `<tr><td colspan="5" class="px-5 py-10 text-center text-xs text-slate-400">Belum ada data siswa.</td></tr>`
                     : list.map(s => `
                     <tr class="hover:bg-slate-50/70">
                       <td class="px-5 py-3.5 font-semibold text-navy-900">${UI.escapeHtml(s.name)}</td>
                       <td class="px-5 py-3.5 font-mono text-xs text-slate-600">${UI.escapeHtml(s.nis)} / ${UI.escapeHtml(s.nisn)}</td>
                       <td class="px-5 py-3.5">${UI.escapeHtml(s.className)}</td>
                       <td class="px-5 py-3.5"><span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-700">${s.status}</span></td>
-                      <td class="px-5 py-3.5 text-right">
-                        <button onclick="AdminApp.deleteStudent('${s.id}')" class="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50" title="Hapus">
-                          <i data-lucide="trash-2" class="w-4 h-4"></i>
-                        </button>
-                      </td>
+                      <td class="px-5 py-3.5 text-right"><button onclick="AdminApp.deleteStudent('${s.id}')" class="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50"><i data-lucide="trash-2" class="w-4 h-4"></i></button></td>
                     </tr>
                   `).join('')}
                 </tbody>
@@ -1632,23 +1791,16 @@
           <div class="space-y-4">
             <div class="flex items-center justify-between">
               <h3 class="font-bold text-navy-900">Data Kelas / Rombongan Belajar (${list.length})</h3>
-              <button onclick="AdminApp.openAddClassModal()" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center gap-1.5">
-                <i data-lucide="plus" class="w-4 h-4"></i> Tambah Kelas
-              </button>
+              <button onclick="AdminApp.openAddClassModal()" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center gap-1.5"><i data-lucide="plus" class="w-4 h-4"></i> Tambah Kelas</button>
             </div>
             ${list.length === 0
-              ? `<div class="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-400">Belum ada data kelas. Klik <strong>Tambah Kelas</strong> untuk memulai.</div>`
-              : `<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                  ${list.map(c => `
-                    <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 space-y-3">
-                      <div class="flex items-center justify-between">
-                        <span class="px-3 py-1 rounded-xl bg-navy-900 text-white font-bold text-sm">${UI.escapeHtml(c.name)}</span>
-                        <span class="text-xs font-semibold text-blue-600">${c.totalStudents} Peserta</span>
-                      </div>
-                      <div class="text-xs text-slate-500">Wali Kelas / Pembimbing:<br/><strong class="text-navy-900 text-sm">${UI.escapeHtml(c.waliKelas)}</strong></div>
-                    </div>
-                  `).join('')}
-                </div>`
+              ? `<div class="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-400">Belum ada data kelas.</div>`
+              : `<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">${list.map(c => `
+                  <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 space-y-3">
+                    <div class="flex items-center justify-between"><span class="px-3 py-1 rounded-xl bg-navy-900 text-white font-bold text-sm">${UI.escapeHtml(c.name)}</span><span class="text-xs font-semibold text-blue-600">${c.totalStudents} Peserta</span></div>
+                    <div class="text-xs text-slate-500">Wali Kelas:<br/><strong class="text-navy-900 text-sm">${UI.escapeHtml(c.waliKelas)}</strong></div>
+                  </div>
+                `).join('')}</div>`
             }
           </div>
         `;
@@ -1660,9 +1812,7 @@
           <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
             <div class="p-5 border-b border-slate-200 flex items-center justify-between gap-3">
               <h3 class="font-bold text-navy-900">Daftar Guru / Dosen Pengampu</h3>
-              <button onclick="AdminApp.openAddTeacherModal()" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center gap-1.5">
-                <i data-lucide="user-plus" class="w-4 h-4"></i> Tambah Pengampu
-              </button>
+              <button onclick="AdminApp.openAddTeacherModal()" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center gap-1.5"><i data-lucide="user-plus" class="w-4 h-4"></i> Tambah Pengampu</button>
             </div>
             <div class="overflow-x-auto">
               <table class="w-full text-left text-sm">
@@ -1670,14 +1820,8 @@
                   <tr><th class="px-5 py-3">Nama Pengampu</th><th class="px-5 py-3">NIP / NIDN</th><th class="px-5 py-3">Mata Pelajaran</th></tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">
-                  ${list.length === 0
-                    ? `<tr><td colspan="3" class="px-5 py-10 text-center text-xs text-slate-400">Belum ada data pengampu.</td></tr>`
-                    : list.map(t => `
-                    <tr>
-                      <td class="px-5 py-3.5 font-semibold text-navy-900">${UI.escapeHtml(t.name)}</td>
-                      <td class="px-5 py-3.5 font-mono text-xs text-slate-600">${UI.escapeHtml(t.nip)}</td>
-                      <td class="px-5 py-3.5">${UI.escapeHtml(t.subject)}</td>
-                    </tr>
+                  ${list.length === 0 ? `<tr><td colspan="3" class="px-5 py-10 text-center text-xs text-slate-400">Belum ada data pengampu.</td></tr>` : list.map(t => `
+                    <tr><td class="px-5 py-3.5 font-semibold text-navy-900">${UI.escapeHtml(t.name)}</td><td class="px-5 py-3.5 font-mono text-xs text-slate-600">${UI.escapeHtml(t.nip)}</td><td class="px-5 py-3.5">${UI.escapeHtml(t.subject)}</td></tr>
                   `).join('')}
                 </tbody>
               </table>
@@ -1692,27 +1836,23 @@
           <div class="space-y-4">
             <div class="flex items-center justify-between">
               <h3 class="font-bold text-navy-900">Daftar Mata Pelajaran / Mata Kuliah</h3>
-              <button onclick="AdminApp.openAddSubjectModal()" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center gap-1.5">
-                <i data-lucide="plus" class="w-4 h-4"></i> Tambah Mapel
-              </button>
+              <button onclick="AdminApp.openAddSubjectModal()" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center gap-1.5"><i data-lucide="plus" class="w-4 h-4"></i> Tambah Mapel</button>
             </div>
             ${list.length === 0
               ? `<div class="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-400">Belum ada mata pelajaran terdaftar.</div>`
-              : `<div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                  ${list.map(sub => {
-                    const qCount = Store.bySchool('questions', this.selectedSchoolId).filter(q => q.subjectId === sub.id).length;
-                    return `
-                      <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5">
-                        <div class="text-xs font-mono font-bold text-blue-600">${UI.escapeHtml(sub.code)}</div>
-                        <h4 class="font-bold text-navy-900 text-base mt-1">${UI.escapeHtml(sub.name)}</h4>
-                        <div class="mt-3 pt-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
-                          <span>KKM: <strong class="text-navy-900">${sub.kkm}</strong></span>
-                          <span>Bank Soal: <strong class="text-navy-900">${qCount} Butir</strong></span>
-                        </div>
+              : `<div class="grid grid-cols-1 sm:grid-cols-3 gap-4">${list.map(sub => {
+                  const qCount = Store.bySchool('questions', this.selectedSchoolId).filter(q => q.subjectId === sub.id).length;
+                  return `
+                    <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5">
+                      <div class="text-xs font-mono font-bold text-blue-600">${UI.escapeHtml(sub.code)}</div>
+                      <h4 class="font-bold text-navy-900 text-base mt-1">${UI.escapeHtml(sub.name)}</h4>
+                      <div class="mt-3 pt-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+                        <span>KKM: <strong class="text-navy-900">${sub.kkm}</strong></span>
+                        <span>Bank Soal: <strong class="text-navy-900">${qCount} Butir</strong></span>
                       </div>
-                    `;
-                  }).join('')}
-                </div>`
+                    </div>
+                  `;
+                }).join('')}</div>`
             }
           </div>
         `;
@@ -1720,31 +1860,22 @@
 
       pageQuestions() {
         const subjects = Store.bySchool('subjects', this.selectedSchoolId);
-        const list = Store.bySchool('questions', this.selectedSchoolId).filter(q =>
-          this.questionSubjectFilter === 'ALL' || q.subjectId === this.questionSubjectFilter
-        );
+        const list = Store.bySchool('questions', this.selectedSchoolId).filter(q => this.questionSubjectFilter === 'ALL' || q.subjectId === this.questionSubjectFilter);
         return `
           <div class="space-y-4">
             <div class="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h3 class="font-bold text-navy-900">Koleksi Bank Soal (${list.length} Butir)</h3>
-                <p class="text-xs text-slate-500">Mendukung 4 opsi (A–D untuk SD/SMP) maupun 5 opsi (A–E untuk SMA/SMK/PT).</p>
-              </div>
+              <div><h3 class="font-bold text-navy-900">Koleksi Bank Soal (${list.length} Butir)</h3><p class="text-xs text-slate-500">Mendukung 4 opsi (A–D) maupun 5 opsi (A–E).</p></div>
               <div class="flex flex-wrap items-center gap-2">
-                <select onchange="AdminApp.questionSubjectFilter=this.value; AdminApp.render();"
-                  class="px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold">
+                <select onchange="AdminApp.questionSubjectFilter=this.value; AdminApp.render();" class="px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold">
                   <option value="ALL">Semua Mapel</option>
                   ${subjects.map(s => `<option value="${s.id}" ${this.questionSubjectFilter === s.id ? 'selected' : ''}>${UI.escapeHtml(s.name)}</option>`).join('')}
                 </select>
-                <button onclick="AdminApp.openAddQuestionModal()" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center gap-1.5">
-                  <i data-lucide="plus-circle" class="w-4 h-4"></i> Tambah Soal
-                </button>
+                <button onclick="AdminApp.openAddQuestionModal()" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center gap-1.5"><i data-lucide="plus-circle" class="w-4 h-4"></i> Tambah Soal</button>
               </div>
             </div>
-
             <div class="space-y-3">
               ${list.length === 0
-                ? `<div class="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-400">Belum ada butir soal di Bank Soal.</div>`
+                ? `<div class="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-400">Belum ada butir soal.</div>`
                 : list.map((q, idx) => {
                   const keys = q.options.E ? ['A','B','C','D','E'] : ['A','B','C','D'];
                   return `
@@ -1753,18 +1884,12 @@
                         <span class="px-2.5 py-1 rounded-lg bg-blue-50 text-blue-700 font-bold text-xs">${UI.escapeHtml(q.subjectName)}</span>
                         <div class="flex items-center gap-2">
                           <span class="px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-800 font-bold text-xs">Kunci: ${q.correct}</span>
-                          <button onclick="AdminApp.deleteQuestion('${q.id}')" class="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50" title="Hapus Soal">
-                            <i data-lucide="trash-2" class="w-4 h-4"></i>
-                          </button>
+                          <button onclick="AdminApp.deleteQuestion('${q.id}')" class="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
                         </div>
                       </div>
                       <p class="font-semibold text-navy-900 text-sm">${idx + 1}. ${UI.escapeHtml(q.text)}</p>
                       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-${keys.length} gap-2 text-xs">
-                        ${keys.map(k => `
-                          <div class="p-2 rounded-lg border ${q.correct === k ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-semibold' : 'bg-slate-50 border-slate-200 text-slate-600'}">
-                            <strong>${k}.</strong> ${UI.escapeHtml(q.options[k])}
-                          </div>
-                        `).join('')}
+                        ${keys.map(k => `<div class="p-2 rounded-lg border ${q.correct === k ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-semibold' : 'bg-slate-50 border-slate-200 text-slate-600'}"><strong>${k}.</strong> ${UI.escapeHtml(q.options[k])}</div>`).join('')}
                       </div>
                     </div>
                   `;
@@ -1779,15 +1904,9 @@
         return `
           <div class="space-y-4">
             <div class="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h3 class="font-bold text-navy-900">Daftar Paket Ujian</h3>
-                <p class="text-xs text-slate-500">Atur durasi, pengacakan soal, token, serta aktivasi ujian.</p>
-              </div>
-              <button onclick="AdminApp.openAddExamModal()" class="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center gap-1.5">
-                <i data-lucide="plus" class="w-4 h-4"></i> Buat Ujian Baru
-              </button>
+              <div><h3 class="font-bold text-navy-900">Daftar Paket Ujian</h3><p class="text-xs text-slate-500">Atur durasi, pengacakan soal, token, serta aktivasi ujian.</p></div>
+              <button onclick="AdminApp.openAddExamModal()" class="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center gap-1.5"><i data-lucide="plus" class="w-4 h-4"></i> Buat Ujian Baru</button>
             </div>
-
             <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
               ${list.length === 0
                 ? `<div class="md:col-span-2 bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-400">Belum ada paket ujian.</div>`
@@ -1795,16 +1914,11 @@
                 <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 space-y-4">
                   <div class="flex items-start justify-between gap-3">
                     <div>
-                      <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold ${e.active ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'}">
-                        ${e.active ? 'AKTIF' : 'NONAKTIF'}
-                      </span>
+                      <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold ${e.active ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'}">${e.active ? 'AKTIF' : 'NONAKTIF'}</span>
                       <h4 class="font-bold text-navy-900 text-base mt-1.5">${UI.escapeHtml(e.title)}</h4>
                       <p class="text-xs text-slate-500 mt-0.5">${UI.escapeHtml(e.subjectName)} • Kelas ${UI.escapeHtml(e.className)}</p>
                     </div>
-                    <button onclick="AdminApp.toggleExamActive('${e.id}')"
-                      class="px-3 py-1.5 rounded-xl text-xs font-bold border transition ${e.active ? 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100' : 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'}">
-                      ${e.active ? 'Nonaktifkan' : 'Aktifkan'}
-                    </button>
+                    <button onclick="AdminApp.toggleExamActive('${e.id}')" class="px-3 py-1.5 rounded-xl text-xs font-bold border transition ${e.active ? 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100' : 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'}">${e.active ? 'Nonaktifkan' : 'Aktifkan'}</button>
                   </div>
                   <div class="grid grid-cols-3 gap-2 text-xs bg-slate-50 p-3 rounded-xl border border-slate-200">
                     <div><span class="text-slate-400 block">Durasi</span><strong class="text-navy-900">${e.durationMinutes} Menit</strong></div>
@@ -1830,18 +1944,11 @@
         return `
           <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
             <div class="p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h3 class="font-bold text-navy-900">Jadwal Pelaksanaan Ujian</h3>
-                <p class="text-xs text-slate-500">Atur tanggal, jam mulai/selesai, dan durasi setiap sesi ujian.</p>
-              </div>
-              <button onclick="AdminApp.openAddExamModal()" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center gap-1.5">
-                <i data-lucide="calendar-plus" class="w-4 h-4"></i> Tambah Jadwal
-              </button>
+              <div><h3 class="font-bold text-navy-900">Jadwal Pelaksanaan Ujian</h3><p class="text-xs text-slate-500">Atur tanggal, jam mulai/selesai, dan durasi setiap sesi ujian.</p></div>
+              <button onclick="AdminApp.openAddExamModal()" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center gap-1.5"><i data-lucide="calendar-plus" class="w-4 h-4"></i> Tambah Jadwal</button>
             </div>
             <div class="divide-y divide-slate-100">
-              ${list.length === 0
-                ? `<div class="p-10 text-center text-xs text-slate-400">Belum ada jadwal ujian tersimpan.</div>`
-                : list.map(e => `
+              ${list.length === 0 ? `<div class="p-10 text-center text-xs text-slate-400">Belum ada jadwal ujian.</div>` : list.map(e => `
                 <div class="p-5 flex flex-wrap items-center justify-between gap-4">
                   <div class="flex items-center gap-4">
                     <div class="w-14 h-14 rounded-2xl bg-navy-900 text-white flex flex-col items-center justify-center shrink-0">
@@ -1854,12 +1961,8 @@
                     </div>
                   </div>
                   <div class="flex items-center gap-2.5">
-                    <span class="px-3 py-1 rounded-full text-xs font-bold ${e.active ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'}">
-                      ${e.active ? 'Berlangsung / Dibuka' : 'Terjadwal'}
-                    </span>
-                    <button onclick="AdminApp.openEditScheduleModal('${e.id}')" class="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-navy-800 font-semibold text-xs flex items-center gap-1">
-                      <i data-lucide="edit-2" class="w-3.5 h-3.5"></i> Atur
-                    </button>
+                    <span class="px-3 py-1 rounded-full text-xs font-bold ${e.active ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'}">${e.active ? 'Berlangsung / Dibuka' : 'Terjadwal'}</span>
+                    <button onclick="AdminApp.openEditScheduleModal('${e.id}')" class="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-navy-800 font-semibold text-xs flex items-center gap-1"><i data-lucide="edit-2" class="w-3.5 h-3.5"></i> Atur</button>
                   </div>
                 </div>
               `).join('')}
@@ -1876,21 +1979,14 @@
               ? `<div class="md:col-span-2 lg:col-span-3 bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-400">Belum ada token ujian.</div>`
               : list.map(e => `
               <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 flex flex-col justify-between space-y-4">
-                <div>
-                  <span class="text-xs font-semibold text-slate-500">${UI.escapeHtml(e.subjectName)}</span>
-                  <h4 class="font-bold text-navy-900 text-sm mt-0.5">${UI.escapeHtml(e.title)}</h4>
-                </div>
+                <div><span class="text-xs font-semibold text-slate-500">${UI.escapeHtml(e.subjectName)}</span><h4 class="font-bold text-navy-900 text-sm mt-0.5">${UI.escapeHtml(e.title)}</h4></div>
                 <div class="p-4 rounded-2xl bg-navy-900 text-center">
                   <div class="text-[11px] uppercase tracking-widest text-blue-300">Token Aktif</div>
                   <div class="text-3xl font-mono font-extrabold tracking-[0.25em] text-white mt-1">${UI.escapeHtml(e.token)}</div>
                 </div>
                 <div class="flex items-center gap-2">
-                  <button onclick="UI.copyText('${e.token}')" class="flex-1 py-2.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 font-bold text-xs flex items-center justify-center gap-1.5">
-                    <i data-lucide="copy" class="w-3.5 h-3.5"></i> Salin
-                  </button>
-                  <button onclick="AdminApp.regenerateExamToken('${e.id}')" class="flex-1 py-2.5 rounded-xl bg-navy-800 hover:bg-navy-900 text-white font-bold text-xs flex items-center justify-center gap-1.5">
-                    <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i> Acak Baru
-                  </button>
+                  <button onclick="UI.copyText('${e.token}')" class="flex-1 py-2.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 font-bold text-xs flex items-center justify-center gap-1.5"><i data-lucide="copy" class="w-3.5 h-3.5"></i> Salin</button>
+                  <button onclick="AdminApp.regenerateExamToken('${e.id}')" class="flex-1 py-2.5 rounded-xl bg-navy-800 hover:bg-navy-900 text-white font-bold text-xs flex items-center justify-center gap-1.5"><i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i> Acak Baru</button>
                 </div>
               </div>
             `).join('')}
@@ -1899,91 +1995,46 @@
       },
 
       pageMonitoring() {
-        const filteredSessions = Store.bySchool('examSessions', this.selectedSchoolId).filter(s => {
-          if (this.monitoringFilter === 'ALL') return true;
-          return s.status === this.monitoringFilter;
-        });
+        const filteredSessions = Store.bySchool('examSessions', this.selectedSchoolId).filter(s => this.monitoringFilter === 'ALL' || s.status === this.monitoringFilter);
         const filters = ['ALL', 'Mengerjakan', 'Selesai', 'Gangguan Koneksi'];
-
         return `
           <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
             <div class="p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h3 class="font-bold text-navy-900">Monitoring Peserta Real-Time</h3>
-                <p class="text-xs text-slate-500">Pantau progres, sisa waktu, status koneksi, dan kejadian keamanan perangkat Sentra Lock.</p>
-              </div>
+              <div><h3 class="font-bold text-navy-900">Monitoring Peserta Real-Time</h3><p class="text-xs text-slate-500">Pantau progres, sisa waktu, status koneksi, dan kejadian keamanan perangkat Sentra Lock.</p></div>
               <div class="flex flex-wrap items-center gap-2">
                 <button onclick="AdminApp.toggleLiveSim()" class="px-3.5 py-2 rounded-xl font-semibold text-xs flex items-center gap-1.5 border ${this.liveSimEnabled ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-slate-100 text-slate-600 border-slate-200'}">
-                  <i data-lucide="${this.liveSimEnabled ? 'pause-circle' : 'play-circle'}" class="w-3.5 h-3.5"></i>
-                  <span>${this.liveSimEnabled ? 'Live Timer: ON' : 'Live Timer: PAUSED'}</span>
+                  <i data-lucide="${this.liveSimEnabled ? 'pause-circle' : 'play-circle'}" class="w-3.5 h-3.5"></i><span>${this.liveSimEnabled ? 'Live Timer: ON' : 'Live Timer: PAUSED'}</span>
                 </button>
-                <button onclick="AdminApp.render(); UI.toast('Data monitoring diperbarui.', 'info');" class="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-navy-900 font-semibold text-xs flex items-center gap-1.5">
+                <button onclick="CloudDB.pullAll(false).then(() => AdminApp.render())" class="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-navy-900 font-semibold text-xs flex items-center gap-1.5">
                   <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i> Segarkan
                 </button>
               </div>
             </div>
-
             <div class="px-5 py-3 bg-slate-50/70 border-b border-slate-200 flex flex-wrap items-center gap-2">
-              ${filters.map(f => {
-                const active = this.monitoringFilter === f;
-                return `
-                  <button onclick="AdminApp.monitoringFilter='${f}'; AdminApp.render();"
-                    class="px-3 py-1.5 rounded-lg text-xs font-semibold transition ${active ? 'bg-navy-800 text-white' : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-100'}">
-                    ${f === 'ALL' ? 'Semua Peserta' : f}
-                  </button>
-                `;
-              }).join('')}
+              ${filters.map(f => `<button onclick="AdminApp.monitoringFilter='${f}'; AdminApp.render();" class="px-3 py-1.5 rounded-lg text-xs font-semibold transition ${this.monitoringFilter === f ? 'bg-navy-800 text-white' : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-100'}">${f === 'ALL' ? 'Semua Peserta' : f}</button>`).join('')}
             </div>
-
             <div class="overflow-x-auto">
               <table class="w-full text-left text-xs sm:text-sm">
                 <thead class="bg-slate-50 text-xs uppercase text-slate-500 border-b border-slate-200">
-                  <tr>
-                    <th class="px-4 py-3">Peserta / NIS</th>
-                    <th class="px-4 py-3">Kelas & Ujian</th>
-                    <th class="px-4 py-3">Mulai / Sisa</th>
-                    <th class="px-4 py-3">Status</th>
-                    <th class="px-4 py-3">Koneksi & Aplikasi</th>
-                    <th class="px-4 py-3 text-right">Tindakan</th>
-                  </tr>
+                  <tr><th class="px-4 py-3">Peserta / NIS</th><th class="px-4 py-3">Kelas & Ujian</th><th class="px-4 py-3">Mulai / Sisa</th><th class="px-4 py-3">Status</th><th class="px-4 py-3">Koneksi & Aplikasi</th><th class="px-4 py-3 text-right">Tindakan</th></tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">
                   ${filteredSessions.length === 0
                     ? `<tr><td colspan="6" class="px-4 py-10 text-center text-slate-400 text-xs">Belum ada peserta yang sedang atau telah mengerjakan ujian.</td></tr>`
                     : filteredSessions.map(s => {
-                    const badge = s.status === 'Selesai'
-                      ? 'bg-emerald-100 text-emerald-700'
-                      : (s.status === 'Gangguan Koneksi' ? 'bg-rose-100 text-rose-700' : 'bg-blue-100 text-blue-700');
+                    const badge = s.status === 'Selesai' ? 'bg-emerald-100 text-emerald-700' : (s.status === 'Gangguan Koneksi' ? 'bg-rose-100 text-rose-700' : 'bg-blue-100 text-blue-700');
                     return `
                       <tr class="hover:bg-slate-50/70">
-                        <td class="px-4 py-3.5">
-                          <div class="font-bold text-navy-900">${UI.escapeHtml(s.studentName)}</div>
-                          <div class="font-mono text-xs text-slate-500">${UI.escapeHtml(s.nis)}</div>
-                        </td>
-                        <td class="px-4 py-3.5">
-                          <div class="font-medium text-navy-900">${UI.escapeHtml(s.className)}</div>
-                          <div class="text-xs text-slate-500 max-w-[200px] truncate">${UI.escapeHtml(s.examTitle)}</div>
-                        </td>
-                        <td class="px-4 py-3.5 font-mono text-xs">
-                          <div>Mulai: ${s.startedAt}</div>
-                          <div class="text-blue-700 font-bold">Sisa: ${UI.formatSeconds(s.remainingSeconds)}</div>
-                        </td>
-                        <td class="px-4 py-3.5">
-                          <span class="px-2.5 py-1 rounded-full text-xs font-bold ${badge}">${s.status}</span>
-                          <div class="text-[11px] text-slate-500 mt-1">Progres: ${s.answeredCount}/${s.totalQuestions} soal</div>
-                        </td>
-                        <td class="px-4 py-3.5 text-xs">
-                          <div class="font-semibold ${s.connection === 'Online' ? 'text-emerald-600' : 'text-rose-600'}">${s.connection}</div>
-                          <div class="text-slate-500">${UI.escapeHtml(s.appSecurity)}</div>
-                        </td>
+                        <td class="px-4 py-3.5"><div class="font-bold text-navy-900">${UI.escapeHtml(s.studentName)}</div><div class="font-mono text-xs text-slate-500">${UI.escapeHtml(s.nis)}</div></td>
+                        <td class="px-4 py-3.5"><div class="font-medium text-navy-900">${UI.escapeHtml(s.className)}</div><div class="text-xs text-slate-500 max-w-[200px] truncate">${UI.escapeHtml(s.examTitle)}</div></td>
+                        <td class="px-4 py-3.5 font-mono text-xs"><div>Mulai: ${s.startedAt}</div><div class="text-blue-700 font-bold">Sisa: ${UI.formatSeconds(s.remainingSeconds)}</div></td>
+                        <td class="px-4 py-3.5"><span class="px-2.5 py-1 rounded-full text-xs font-bold ${badge}">${s.status}</span><div class="text-[11px] text-slate-500 mt-1">Progres: ${s.answeredCount}/${s.totalQuestions} soal</div></td>
+                        <td class="px-4 py-3.5 text-xs"><div class="font-semibold ${s.connection === 'Online' ? 'text-emerald-600' : 'text-rose-600'}">${s.connection}</div><div class="text-slate-500">${UI.escapeHtml(s.appSecurity)}</div></td>
                         <td class="px-4 py-3.5 text-right">
                           <div class="inline-flex items-center gap-1.5">
                             <button onclick="AdminApp.viewSessionLogs('${UI.escapeHtml(s.studentName)}')" class="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-navy-800 font-semibold text-xs">Log</button>
                             ${s.status === 'Gangguan Koneksi' ? `<button onclick="AdminApp.recoverSessionConnection('${s.id}')" class="px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-semibold text-xs">Pulihkan</button>` : ''}
-                            ${s.status !== 'Selesai'
-                              ? `<button onclick="AdminApp.forceFinishSession('${s.id}')" class="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold text-xs">Akhiri</button>`
-                              : `<span class="text-xs font-bold text-emerald-700 pl-1">Nilai: ${s.score}</span>`
-                            }
+                            ${s.status !== 'Selesai' ? `<button onclick="AdminApp.forceFinishSession('${s.id}')" class="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold text-xs">Akhiri</button>` : `<span class="text-xs font-bold text-emerald-700 pl-1">Nilai: ${s.score}</span>`}
                           </div>
                         </td>
                       </tr>
@@ -1998,71 +2049,44 @@
 
       pageAdminPin() {
         const school = this.getActiveSchool();
-        if (!school) {
-          return `<div class="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-500">Pilih sekolah tertentu pada pemilih sekolah di kanan atas untuk menerbitkan <strong>PIN Keluar 6 Digit</strong>.</div>`;
-        }
+        if (!school) return `<div class="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-500">Pilih sekolah tertentu pada pemilih sekolah di kanan atas untuk menerbitkan <strong>PIN Keluar 6 Digit</strong>.</div>`;
         const activePin = school.exitPin || '';
         const exitAuths = Store.bySchool('exitAuthorizations', school.id);
         return `
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 space-y-5">
               <div class="flex items-center gap-3">
-                <div class="w-10 h-10 rounded-xl bg-navy-900 text-white flex items-center justify-center">
-                  <i data-lucide="shield-lock" class="w-5 h-5"></i>
-                </div>
+                <div class="w-10 h-10 rounded-xl bg-navy-900 text-white flex items-center justify-center"><i data-lucide="shield-lock" class="w-5 h-5"></i></div>
                 <div>
                   <h3 class="font-bold text-navy-900">Generator PIN Keluar 6 Digit (${UI.escapeHtml(school.name)})</h3>
-                  <p class="text-xs text-slate-500">PIN ini hanya berlaku untuk siswa ${UI.escapeHtml(school.name)} agar bisa keluar dari Sentra Lock setelah selesai ujian.</p>
+                  <p class="text-xs text-slate-500">PIN ini disinkronkan langsung ke Supabase agar siswa dapat keluar dari Sentra Lock.</p>
                 </div>
               </div>
-
               <div class="p-6 rounded-2xl bg-navy-900 text-center space-y-2">
                 <div class="text-[11px] uppercase tracking-widest text-blue-300 font-semibold">Kode PIN Keluar Aktif (6 Digit)</div>
                 ${activePin
-                  ? `<div class="text-4xl font-mono font-extrabold tracking-[0.35em] text-white pl-2">${UI.escapeHtml(activePin)}</div>
-                     <div class="text-[11px] text-slate-300">Diterbitkan: ${UI.escapeHtml(school.exitPinGeneratedAt || '-')}</div>`
-                  : `<div class="text-lg font-bold text-amber-300 py-2">Belum Ada PIN Aktif</div>
-                     <div class="text-[11px] text-slate-400">Klik tombol Generate di bawah untuk menerbitkan kode keluar 6 digit.</div>`
+                  ? `<div class="text-4xl font-mono font-extrabold tracking-[0.35em] text-white pl-2">${UI.escapeHtml(activePin)}</div><div class="text-[11px] text-slate-300">Diterbitkan: ${UI.escapeHtml(school.exitPinGeneratedAt || '-')}</div>`
+                  : `<div class="text-lg font-bold text-amber-300 py-2">Belum Ada PIN Aktif</div><div class="text-[11px] text-slate-400">Klik tombol Generate di bawah untuk menerbitkan kode keluar 6 digit.</div>`
                 }
               </div>
-
               <div class="flex flex-wrap items-center gap-2.5">
-                <button type="button" onclick="AdminApp.generateExitPin6Digit()" class="flex-1 py-3 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-md shadow-blue-600/20">
-                  <i data-lucide="refresh-cw" class="w-4 h-4"></i> Generate PIN 6 Digit Baru
-                </button>
-                ${activePin ? `
-                  <button type="button" onclick="UI.copyText('${activePin}')" class="py-3 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-navy-900 font-bold text-xs flex items-center gap-1.5">
-                    <i data-lucide="copy" class="w-4 h-4"></i> Salin
-                  </button>
-                  <button type="button" onclick="AdminApp.revokeExitPin()" class="py-3 px-3.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs" title="Nonaktifkan PIN">
-                    <i data-lucide="ban" class="w-4 h-4"></i>
-                  </button>
-                ` : ''}
+                <button type="button" onclick="AdminApp.generateExitPin6Digit()" class="flex-1 py-3 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-md shadow-blue-600/20"><i data-lucide="refresh-cw" class="w-4 h-4"></i> Generate PIN 6 Digit Baru</button>
+                ${activePin ? `<button type="button" onclick="UI.copyText('${activePin}')" class="py-3 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-navy-900 font-bold text-xs flex items-center gap-1.5"><i data-lucide="copy" class="w-4 h-4"></i> Salin</button><button type="button" onclick="AdminApp.revokeExitPin()" class="py-3 px-3.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs"><i data-lucide="ban" class="w-4 h-4"></i></button>` : ''}
               </div>
-
               <form onsubmit="AdminApp.updateAdminPinPolicy(event)" class="pt-4 border-t border-slate-200 flex items-end gap-3">
                 <div class="flex-1">
                   <label class="block text-xs font-semibold text-slate-600 mb-1">Batas Maksimal Percobaan Salah Siswa</label>
-                  <input id="cfg-max-try" type="number" min="1" max="10" value="${school.maxPinAttempts || 3}"
-                    class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
+                  <input id="cfg-max-try" type="number" min="1" max="10" value="${school.maxPinAttempts || 3}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
                 </div>
-                <button type="submit" class="px-4 py-2.5 rounded-xl bg-navy-800 hover:bg-navy-900 text-white font-bold text-xs">
-                  Simpan Batas
-                </button>
+                <button type="submit" class="px-4 py-2.5 rounded-xl bg-navy-800 hover:bg-navy-900 text-white font-bold text-xs">Simpan Batas</button>
               </form>
             </div>
-
             <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 space-y-4">
               <h3 class="font-bold text-navy-900">Riwayat Otorisasi Keluar</h3>
               <div class="space-y-2.5">
-                ${exitAuths.length === 0
-                  ? `<div class="py-10 text-center text-xs text-slate-400">Belum ada siswa yang keluar menggunakan PIN Exit.</div>`
-                  : exitAuths.map(ex => `
+                ${exitAuths.length === 0 ? `<div class="py-10 text-center text-xs text-slate-400">Belum ada siswa yang keluar menggunakan PIN Exit.</div>` : exitAuths.map(ex => `
                   <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between text-xs">
-                    <div>
-                      <div class="font-bold text-navy-900">${UI.escapeHtml(ex.student)}</div>
-                      <div class="text-slate-500">${UI.escapeHtml(ex.reason)} • ${ex.time}</div>
-                    </div>
+                    <div><div class="font-bold text-navy-900">${UI.escapeHtml(ex.student)}</div><div class="text-slate-500">${UI.escapeHtml(ex.reason)} • ${ex.time}</div></div>
                     <span class="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-700 font-bold">${ex.status}</span>
                   </div>
                 `).join('')}
@@ -2073,18 +2097,12 @@
       },
 
       pageLogs() {
-        const list = Store.bySchool('securityLogs', this.selectedSchoolId).filter(l =>
-          this.logSeverityFilter === 'ALL' || l.severity === this.logSeverityFilter
-        );
+        const list = Store.bySchool('securityLogs', this.selectedSchoolId).filter(l => this.logSeverityFilter === 'ALL' || l.severity === this.logSeverityFilter);
         return `
           <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
             <div class="p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h3 class="font-bold text-navy-900">Riwayat Aktivitas & Log Keamanan</h3>
-                <p class="text-xs text-slate-500">Merekam login, mulai ujian, kehilangan fokus, percobaan PIN, hingga pengumpulan.</p>
-              </div>
-              <select onchange="AdminApp.logSeverityFilter=this.value; AdminApp.render();"
-                class="px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold">
+              <div><h3 class="font-bold text-navy-900">Riwayat Aktivitas & Log Keamanan</h3><p class="text-xs text-slate-500">Merekam login, mulai ujian, kehilangan fokus, percobaan PIN, hingga pengumpulan.</p></div>
+              <select onchange="AdminApp.logSeverityFilter=this.value; AdminApp.render();" class="px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold">
                 <option value="ALL" ${this.logSeverityFilter === 'ALL' ? 'selected' : ''}>Semua Level</option>
                 <option value="danger" ${this.logSeverityFilter === 'danger' ? 'selected' : ''}>Bahaya / Kritis</option>
                 <option value="warning" ${this.logSeverityFilter === 'warning' ? 'selected' : ''}>Peringatan</option>
@@ -2093,19 +2111,11 @@
               </select>
             </div>
             <div class="divide-y divide-slate-100">
-              ${list.length === 0
-                ? `<div class="p-10 text-center text-xs text-slate-400">Belum ada riwayat aktivitas tercatat.</div>`
-                : list.map(log => {
+              ${list.length === 0 ? `<div class="p-10 text-center text-xs text-slate-400">Belum ada riwayat aktivitas tercatat.</div>` : list.map(log => {
                 const badge = log.severity === 'danger' ? 'bg-rose-100 text-rose-700' : (log.severity === 'warning' ? 'bg-amber-100 text-amber-800' : (log.severity === 'success' ? 'bg-emerald-100 text-emerald-700' : 'bg-blue-100 text-blue-700'));
                 return `
                   <div class="px-5 py-3.5 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm">
-                    <div class="space-y-0.5">
-                      <div class="flex items-center gap-2">
-                        <span class="px-2 py-0.5 rounded font-mono text-[11px] font-bold ${badge}">${log.type}</span>
-                        <span class="font-bold text-navy-900">${UI.escapeHtml(log.user)}</span>
-                      </div>
-                      <p class="text-slate-600 text-xs">${UI.escapeHtml(log.message)}</p>
-                    </div>
+                    <div class="space-y-0.5"><div class="flex items-center gap-2"><span class="px-2 py-0.5 rounded font-mono text-[11px] font-bold ${badge}">${log.type}</span><span class="font-bold text-navy-900">${UI.escapeHtml(log.user)}</span></div><p class="text-slate-600 text-xs">${UI.escapeHtml(log.message)}</p></div>
                     <span class="font-mono text-xs text-slate-400">${log.time}</span>
                   </div>
                 `;
@@ -2120,36 +2130,17 @@
         return `
           <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
             <div class="p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h3 class="font-bold text-navy-900">Rekapitulasi Hasil Ujian</h3>
-                <p class="text-xs text-slate-500">${finished.length} peserta telah menyelesaikan ujian</p>
-              </div>
-              <button onclick="AdminApp.exportResultsCSV()" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs flex items-center gap-1.5">
-                <i data-lucide="download" class="w-4 h-4"></i> Ekspor CSV
-              </button>
+              <div><h3 class="font-bold text-navy-900">Rekapitulasi Hasil Ujian</h3><p class="text-xs text-slate-500">${finished.length} peserta telah menyelesaikan ujian</p></div>
+              <button onclick="AdminApp.exportResultsCSV()" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs flex items-center gap-1.5"><i data-lucide="download" class="w-4 h-4"></i> Ekspor CSV</button>
             </div>
             <div class="overflow-x-auto">
               <table class="w-full text-left text-sm">
                 <thead class="bg-slate-50 text-xs uppercase text-slate-500 border-b border-slate-200">
-                  <tr>
-                    <th class="px-5 py-3">Nama Siswa</th>
-                    <th class="px-5 py-3">Kelas</th>
-                    <th class="px-5 py-3">Ujian</th>
-                    <th class="px-5 py-3">Dijawab</th>
-                    <th class="px-5 py-3">Nilai</th>
-                  </tr>
+                  <tr><th class="px-5 py-3">Nama Siswa</th><th class="px-5 py-3">Kelas</th><th class="px-5 py-3">Ujian</th><th class="px-5 py-3">Dijawab</th><th class="px-5 py-3">Nilai</th></tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">
-                  ${finished.length === 0
-                    ? `<tr><td colspan="5" class="px-5 py-10 text-center text-xs text-slate-400">Belum ada hasil ujian yang masuk.</td></tr>`
-                    : finished.map(s => `
-                    <tr>
-                      <td class="px-5 py-3.5 font-semibold text-navy-900">${UI.escapeHtml(s.studentName)}</td>
-                      <td class="px-5 py-3.5">${UI.escapeHtml(s.className)}</td>
-                      <td class="px-5 py-3.5 text-xs text-slate-600">${UI.escapeHtml(s.examTitle)}</td>
-                      <td class="px-5 py-3.5">${s.answeredCount}/${s.totalQuestions}</td>
-                      <td class="px-5 py-3.5"><span class="px-3 py-1 rounded-lg bg-blue-50 text-blue-700 font-extrabold">${s.score}</span></td>
-                    </tr>
+                  ${finished.length === 0 ? `<tr><td colspan="5" class="px-5 py-10 text-center text-xs text-slate-400">Belum ada hasil ujian yang masuk.</td></tr>` : finished.map(s => `
+                    <tr><td class="px-5 py-3.5 font-semibold text-navy-900">${UI.escapeHtml(s.studentName)}</td><td class="px-5 py-3.5">${UI.escapeHtml(s.className)}</td><td class="px-5 py-3.5 text-xs text-slate-600">${UI.escapeHtml(s.examTitle)}</td><td class="px-5 py-3.5">${s.answeredCount}/${s.totalQuestions}</td><td class="px-5 py-3.5"><span class="px-3 py-1 rounded-lg bg-blue-50 text-blue-700 font-extrabold">${s.score}</span></td></tr>
                   `).join('')}
                 </tbody>
               </table>
@@ -2160,56 +2151,32 @@
 
       pageSettings() {
         const school = this.getActiveSchool();
-        if (!school) {
-          return `<div class="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-500">Pilih sekolah tertentu pada pemilih sekolah di kanan atas untuk mengubah identitas & pengaturan sekolah tersebut.</div>`;
-        }
+        if (!school) return `<div class="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-500">Pilih sekolah tertentu pada pemilih sekolah di kanan atas untuk mengubah identitas & pengaturan sekolah tersebut.</div>`;
         return `
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-6">
               <h3 class="font-bold text-navy-900 mb-1">Identitas Sekolah & Jenjang</h3>
               <p class="text-xs text-slate-500 mb-4">Nama sekolah dan jenjang ini tampil di bawah tulisan <strong>SENTRA LOCK</strong> saat siswa masuk menggunakan NPSN <strong class="font-mono">${UI.escapeHtml(school.npsn)}</strong>.</p>
               <form onsubmit="AdminApp.updateSchoolSettings(event)" class="space-y-4">
-                <div>
-                  <label class="block text-xs font-semibold text-slate-600 mb-1">Nama Sekolah / Institusi</label>
-                  <input id="set-school-name" required value="${UI.escapeHtml(school.name)}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
-                </div>
-                <div>
-                  <label class="block text-xs font-semibold text-slate-600 mb-1">Jenjang Pendidikan</label>
-                  <select id="set-school-level" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm">
-                    ${SCHOOL_LEVELS.map(l => `<option value="${l}" ${school.level === l ? 'selected' : ''}>${l}</option>`).join('')}
-                  </select>
-                </div>
-                <div>
-                  <label class="block text-xs font-semibold text-slate-600 mb-1">Alamat Sekolah (Opsional)</label>
-                  <input id="set-school-addr" value="${UI.escapeHtml(school.address)}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
-                </div>
-                <div>
-                  <label class="block text-xs font-semibold text-slate-600 mb-1">Ubah Password Admin Sekolah (Opsional)</label>
-                  <input id="set-admin-pass" type="password" placeholder="Kosongkan jika tidak mengubah password" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
-                </div>
-                <label class="flex items-center gap-2.5 text-sm font-medium text-slate-700">
-                  <input id="set-show-score" type="checkbox" ${school.allowShowScoreAfterSubmit ? 'checked' : ''} class="w-4 h-4 rounded text-blue-600" />
-                  Tampilkan nilai langsung setelah siswa menyelesaikan ujian
-                </label>
+                <div><label class="block text-xs font-semibold text-slate-600 mb-1">Nama Sekolah / Institusi</label><input id="set-school-name" required value="${UI.escapeHtml(school.name)}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" /></div>
+                <div><label class="block text-xs font-semibold text-slate-600 mb-1">Jenjang Pendidikan</label><select id="set-school-level" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm">${SCHOOL_LEVELS.map(l => `<option value="${l}" ${school.level === l ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+                <div><label class="block text-xs font-semibold text-slate-600 mb-1">Alamat Sekolah (Opsional)</label><input id="set-school-addr" value="${UI.escapeHtml(school.address)}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" /></div>
+                <div><label class="block text-xs font-semibold text-slate-600 mb-1">Ubah Password Admin Sekolah (Opsional)</label><input id="set-admin-pass" type="password" placeholder="Kosongkan jika tidak mengubah password" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" /></div>
+                <label class="flex items-center gap-2.5 text-sm font-medium text-slate-700"><input id="set-show-score" type="checkbox" ${school.allowShowScoreAfterSubmit ? 'checked' : ''} class="w-4 h-4 rounded text-blue-600" /> Tampilkan nilai langsung setelah siswa menyelesaikan ujian</label>
                 <button type="submit" class="px-5 py-2.5 rounded-xl bg-navy-800 hover:bg-navy-900 text-white font-bold text-sm">Simpan Pengaturan</button>
               </form>
             </div>
-
             <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 space-y-3">
-              <h3 class="font-bold text-navy-900">Arsitektur Multi-Sekolah (SaaS)</h3>
-              <p class="text-xs text-slate-500">Satu aplikasi APK Sentra Lock dan satu Dashboard PWA dapat dipakai ratusan sekolah lintas jenjang secara bersamaan.</p>
+              <h3 class="font-bold text-navy-900">Status Koneksi Backend Supabase</h3>
+              <p class="text-xs text-slate-500">Aplikasi ini telah terhubung langsung ke proyek Supabase Anda secara real-time.</p>
               <div class="space-y-2 text-xs">
+                <div class="p-3 rounded-xl border flex items-center justify-between ${CloudDB.isReady() ? 'bg-emerald-50 border-emerald-200 text-emerald-900' : 'bg-amber-50 border-amber-200 text-amber-900'}">
+                  <span class="font-semibold">Status Database Cloud</span>
+                  <span class="px-2 py-0.5 rounded font-bold ${CloudDB.isReady() ? 'bg-emerald-600 text-white' : 'bg-amber-500 text-white'}">${CloudDB.isReady() ? 'TERHUBUNG' : 'BELUM DIISI'}</span>
+                </div>
                 <div class="p-3 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-between">
-                  <span class="font-semibold text-blue-900">Kode Sekolah / NPSN Aktif</span>
+                  <span class="font-semibold text-blue-900">Kode Sekolah / NPSN</span>
                   <span class="px-2 py-0.5 rounded bg-blue-600 text-white font-mono font-bold">${UI.escapeHtml(school.npsn)}</span>
-                </div>
-                <div class="p-3 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between">
-                  <span class="font-semibold text-emerald-900">Isolasi Data (Tenant)</span>
-                  <span class="px-2 py-0.5 rounded bg-emerald-600 text-white font-bold">Per schoolId</span>
-                </div>
-                <div class="p-3 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-between">
-                  <span class="font-semibold text-amber-900">Dukungan Opsi Jawaban</span>
-                  <span class="px-2 py-0.5 rounded bg-amber-600 text-white font-bold">A–D & A–E</span>
                 </div>
               </div>
             </div>
