@@ -1339,7 +1339,12 @@
                   <span class="px-3 py-1 rounded-xl bg-navy-900 text-white font-extrabold text-xs">Soal No. ${this.currentQuestionIdx + 1} dari ${total}</span>
                   <div class="flex items-center gap-2 text-[11px] text-emerald-600 font-semibold"><i data-lucide="cloud-check" class="w-3.5 h-3.5"></i><span>Tersimpan ${this.lastSavedAt || ''}</span></div>
                 </div>
-                <div class="text-navy-900 font-semibold text-base sm:text-lg leading-relaxed">${UI.escapeHtml(q.text)}</div>
+                <div class="text-navy-900 font-semibold text-base sm:text-lg leading-relaxed whitespace-pre-line">${UI.escapeHtml(q.text)}</div>
+                ${q.image ? `
+                  <div class="rounded-2xl border border-slate-200 bg-slate-50 p-2 flex justify-center">
+                    <img src="${q.image}" alt="Visualisasi Soal" class="max-h-72 w-auto max-w-full rounded-xl object-contain" />
+                  </div>
+                ` : ''}
                 <div class="space-y-2.5">
                   ${optKeys.map((origKey, dispIdx) => {
                     const displayLetter = ['A', 'B', 'C', 'D', 'E'][dispIdx];
